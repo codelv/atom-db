@@ -13,7 +13,7 @@ import weakref
 import bson
 from atom.api import Atom, Dict, Instance, Typed, Value
 
-from .base import JSONSerializer, Model, ModelManager, ModelSerializer, find_subclasses
+from .base import Model, ModelManager, ModelSerializer
 
 
 class NoSQLModelSerializer(ModelSerializer):
@@ -57,12 +57,6 @@ class NoSQLModelSerializer(ModelSerializer):
         if _id is None:
             return state
         return {"_id": _id, "__ref__": ref, "__model__": obj.__model__}
-
-    def _default_registry(self):
-        """Add all nosql and json models to the registry"""
-        registry = JSONSerializer.instance().registry.copy()
-        registry.update({m.__model__: m for m in find_subclasses(NoSQLModel)})
-        return registry
 
 
 class NoSQLDatabaseProxy(Atom):

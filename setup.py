@@ -38,16 +38,12 @@ setup(
     license="MIT",
     long_description=open("README.md").read(),
     long_description_content_type="text/markdown",
-    requires=["atom"],
-    python_requires=">=3.10",
+    python_requires=">=3.12",
     install_requires=["atom>=0.7.0"],
-    optional_requires=[
-        "sqlalchemy<2",
-        "aiomysql",
-        "aiopg",
-        "aiosqlite",  # sql database support
-        "motor",  # nosql database support
-    ],
+    optional_requires={
+        "sql": ["sqlalchemy[asyncio]>=2"], # sql support
+        "nosql": ["motor"],  # nosql support
+    },
     ext_modules=[ext_module],
     packages=find_packages(),
     package_data={'atomdb': ["py.typed"]}

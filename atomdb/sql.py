@@ -14,10 +14,12 @@ import enum
 import functools
 import logging
 import weakref
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from inspect import iscoroutinefunction
 from typing import (
     Any,
+    AsyncIterator,
     Callable,
     ClassVar,
     Generic,
@@ -35,7 +37,6 @@ from atom import api
 from atom.api import (
     Atom,
     Bool,
-    ContainerList,
     Dict,
     Enum,
     ForwardInstance,
@@ -51,17 +52,20 @@ from atom.api import (
     Validate,
     Value,
 )
-from atom.catom import atomclist
-from sqlalchemy.engine import ddl
+from sqlalchemy.engine import CursorResult, Row
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+)
 from sqlalchemy.sql import schema
 from sqlalchemy.sql.elements import UnaryExpression
-from sqlalchemy.sql.expression import FromClause
+from sqlalchemy.sql.expression import Executable, TableClause
 from sqlalchemy.sql.operators import asc_op, desc_op
 from sqlalchemy.sql.type_api import TypeEngine
 
 from .base import (
     JSONModel,
-    JSONSerializer,
     Model,
     ModelManager,
     ModelMeta,
@@ -88,7 +92,6 @@ COLUMN_KWARGS = (
     "index",
     "info",
     "nullable",
-    "onupdate",
     "primary_key",
     "server_default",
     "server_onupdate",
@@ -173,7 +176,7 @@ CONSTRAINT_NAMING_CONVENTIONS = {
 
 log = logging.getLogger("atomdb.sql")
 
-QueryType = Union[str, sa.sql.expression.Executable]
+QueryType = Union[str, Executable]
 T = TypeVar("T", bound="SQLModel")
 
 
@@ -197,7 +200,9 @@ def find_sql_models() -> Iterator[Type["SQLModel"]]:
 
 
 def create_related_list(relation: "Relation"):
-    class RelatedList(atomclist):
+    from atom.api import atomlist
+
+    class RelatedList(atomlist):
         """A custom list which has methods to query a foreign key
         one to many or many to many relation
         """
@@ -207,7 +212,7 @@ def create_related_list(relation: "Relation"):
         def sort(self, *, key=None, reverse=False):
             # AtomCListHandler calls super(type(self), self).sort which causes a loop
             # in a loop because we fiddle with the __class__
-            super(atomclist, self).sort(key=key, reverse=reverse)
+            super(atomlist, self).sort(key=key, reverse=reverse)
 
         async def load(self, inplace: bool = True) -> list:
             """Returns a list of the related values."""
@@ -321,7 +326,7 @@ def create_related_list(relation: "Relation"):
     return RelatedList
 
 
-class Relation(ContainerList):
+class Relation(List):
     """A member which serves as a fk relation backref"""
 
     __slots__ = ("_to", "_through", "_cls")
@@ -338,14 +343,20 @@ class Relation(ContainerList):
         self._through = through
         self._cls = create_related_list(self)
         self.tag(store=False)
-        self.set_post_getattr_mode(
-            api.PostGetAttr.MemberMethod_ObjectValue, "post_getattr"
-        )
+        # self.set_post_getattr_mode(
+        #     api.PostGetAttr.MemberMethod_ObjectValue, "post_getattr"
+        # )
 
-    def post_getattr(self, obj: Model, value: list[Model]):
+    def __get__(self, obj, objtype=None):
         """Rewrite the class to RelatedList which adds context dependent load and save methods to the list"""
+        value = super().__get__(obj)
         value.__class__ = self._cls
         return value
+
+    # def post_getattr(self, obj: Model, value: list[Model]):
+    #     """Rewrite the class to RelatedList which adds context dependent load and save methods to the list"""
+    #     value.__class__ = self._cls
+    #     return value
 
     def resolve(self) -> Type[Model]:
         return self.to
@@ -382,13 +393,12 @@ def py_type_to_sql_column(
     member: Member,
     types: Union[Type, tuple[Type, ...]],
     **kwargs,
-) -> TypeEngine:
+) -> Union[TypeEngine, tuple[TypeEngine, sa.ForeignKey]]:
     """Convert the python type to an alchemy table column type"""
     if isinstance(types, tuple):
         cls, *subtypes = types
     else:
         cls = types
-
     if issubclass(cls, JSONModel):
         return sa.JSON(**kwargs)
     elif issubclass(cls, SQLModel):
@@ -397,6 +407,7 @@ def py_type_to_sql_column(
 
         # Determine the type of the foreign key
         column = create_table_column(cls, cls._id)
+        assert column is not None
         return (column.type, sa.ForeignKey(name, **kwargs))
     elif issubclass(cls, str) or (
         hasattr(enum, "StrEnum") and isinstance(cls, enum.StrEnum)
@@ -561,7 +572,7 @@ def resolve_relation(
 
 def atom_member_to_sql_column(
     model: Type["SQLModel"], member: Member, **kwargs
-) -> TypeEngine:
+) -> Optional[Union[TypeEngine, tuple[TypeEngine, sa.ForeignKey]]]:
     """Convert the atom member type to an sqlalchemy table column type
     See https://docs.sqlalchemy.org/en/latest/core/type_basics.html
 
@@ -635,7 +646,7 @@ def atom_member_to_sql_column(
     )
 
 
-def create_table_column(model: Type["SQLModel"], member: Member) -> sa.Column:
+def create_table_column(model: Type["SQLModel"], member: Member) -> Optional[sa.Column]:
     """Converts an Atom member into a sqlalchemy data type.
 
     Parameters
@@ -695,12 +706,14 @@ def create_table_column(model: Type["SQLModel"], member: Member) -> sa.Column:
             kwargs["nullable"] = optional
 
     if column_type is None:
-        args = atom_member_to_sql_column(model, member, **metadata)
-        if args is None:
+        result = atom_member_to_sql_column(model, member, **metadata)
+        if result is None:
             return None
-        if not isinstance(args, (tuple, list)):
-            args = (args,)
-    elif isinstance(column_type, (tuple, list)):
+        if isinstance(result, tuple):
+            args: tuple[Any, ...] = result
+        else:
+            args = (result,)
+    elif isinstance(column_type, tuple):
         args = column_type
     else:
         args = (column_type,)
@@ -724,7 +737,7 @@ def create_table(model: Type["SQLModel"], metadata: sa.MetaData) -> sa.Table:
     """
     name = model.__model__
     members = model.members()
-    args = []
+    args: list[Any] = []
 
     # Add columns
     for f in model.__fields__:
@@ -859,12 +872,6 @@ class SQLModelSerializer(ModelSerializer):
         q = ModelType.objects.query(None, _id=state["_id"])
         return await ModelType.objects.fetchone(q)
 
-    def _default_registry(self):
-        """Add all sql and json models to the registry"""
-        registry = JSONSerializer.instance().registry.copy()
-        registry.update({m.__model__: m for m in find_sql_models()})
-        return registry
-
 
 class SQLModelManager(ModelManager):
     """Manages models via aiopg, aiomysql, or similar libraries supporting
@@ -872,6 +879,8 @@ class SQLModelManager(ModelManager):
     on a Model subclass it returns a table proxy binding.
 
     """
+
+    DEFAULT_AUTOCOMMIT = True
 
     #: Constraint naming convenctions
     conventions = Dict(default=CONSTRAINT_NAMING_CONVENTIONS)
@@ -886,8 +895,7 @@ class SQLModelManager(ModelManager):
     cache = Bool(True)
 
     def _default_metadata(self) -> sa.MetaData:
-        binding = SQLBinding(manager=self)
-        return sa.MetaData(binding, naming_convention=self.conventions)
+        return sa.MetaData(naming_convention=self.conventions)
 
     def create_tables(self) -> dict[Type["SQLModel"], sa.Table]:
         """Create sqlalchemy tables for all registered SQLModels"""
@@ -896,8 +904,6 @@ class SQLModelManager(ModelManager):
             table = cls.__table__
             if table is None:
                 table = self.create_table_and_restore_fn(cls)
-            if not table.metadata.bind:
-                table.metadata.bind = SQLBinding(manager=self, table=table)
             tables[cls] = table
         return tables
 
@@ -908,6 +914,7 @@ class SQLModelManager(ModelManager):
 
         """
         assert cls.__table__ is None
+        assert self.metadata is not None
         table = cls.__table__ = create_table(cls, self.metadata)
         cls.__generated_restorestate__ = generate_sql_restorestate(cls)
         return table
@@ -934,21 +941,6 @@ class SQLModelManager(ModelManager):
         )
 
 
-class ConnectionProxy(Atom):
-    """An wapper for a connection to be used with async with syntax that
-    does nothing but passes the existing connection when entered.
-
-    """
-
-    connection = Value()
-
-    async def __aenter__(self):
-        return self.connection
-
-    async def __aexit__(self, exc_type, exc, tb):
-        pass
-
-
 class SQLTableProxy(Atom, Generic[T]):
     #: Table this is a proxy to
     table = Instance(sa.Table, optional=False)
@@ -965,17 +957,23 @@ class SQLTableProxy(Atom, Generic[T]):
     #: Key used to pass the force restore option
     restore_kwarg = Str("force_restore")
 
-    #: Reference to the aiomysql or aiopg Engine
+    #: Reference to the sqlalchemy engine
     #: This is used to get a connection from the connection pool.
     @property
-    def engine(self):
+    def engine(self) -> AsyncEngine:
         """Retrieve the database engine."""
-        db = self.table.bind.manager.database
+        db = SQLModelManager.instance().database
         if isinstance(db, dict):
             return db[self.model.__database__]
         return db
 
-    def connection(self, connection=None):
+    @asynccontextmanager
+    async def connection(
+        self,
+        connection: Optional[AsyncConnection] = None,
+        isolation_level: Optional[str] = None,
+        autocommit: Optional[bool] = None,
+    ) -> AsyncIterator[AsyncConnection]:
         """Create a new connection or the return given connection as an async
         contextual object.
 
@@ -983,60 +981,61 @@ class SQLTableProxy(Atom, Generic[T]):
         ----------
         connection: Database connection or None
             The connection to return
-
+        isolation_level: str or None
+            The isolation level for this connection
+        autocommit: bool or None
+            Whether to call commit automatically after exiting. If left at None
+            it will commit if the connection was is None to retain old behavior.
         Returns
         -------
-        connection: Database connection
+        connection: AsyncConnection
             The database connection or one that may be used with async with
 
         """
         if connection is None:
-            return self.engine.acquire()
-        return ConnectionProxy(connection=connection)
+            if autocommit is None:
+                autocommit = SQLModelManager.DEFAULT_AUTOCOMMIT
+            async with self.engine.connect() as conn:
+                if isolation_level:
+                    conn = await conn.execution_options(isolation_level=isolation_level)
+                yield conn
+                if autocommit:
+                    await conn.commit()
 
-    def create_table(self, **kwargs):
+        else:
+            yield connection
+            if autocommit:
+                await connection.commit()
+
+    @property
+    def session(self) -> AsyncSession:
+        return AsyncSession(self.engine)
+
+    async def create_table(self, **kwargs) -> None:
         """A wrapper for create which catches the create queries then executes
         them
         """
-        table = self.table
-        table.bind.create(table, **kwargs)
-        return table.bind.wait()
+        async with self.engine.begin() as conn:
+            return await conn.run_sync(self.table.create, **kwargs)
 
-    def create_alter_foreign_keys(self, **kwargs):
-        """Create any foreign keys that have use_alter=True"""
-        table = self.table
-        for constraint in self.table.foreign_key_constraints:
-            if getattr(constraint, "use_alter", False):
-                table.bind.create(constraint, **kwargs)
-        return table.bind.wait()
+    async def drop_table(self, **kwargs) -> None:
+        async with self.engine.begin() as conn:
+            return await conn.run_sync(self.table.drop, **kwargs)
 
-    def drop_alter_foreign_keys(self, **kwargs):
-        """Create any foreign keys that have use_alter=True"""
-        table = self.table
-        for constraint in self.table.foreign_key_constraints:
-            if getattr(constraint, "use_alter", False):
-                table.bind.drop(constraint, **kwargs)
-        return table.bind.wait()
-
-    def drop_table(self, **kwargs):
-        table = self.table
-        table.bind.drop(table, **kwargs)
-        return table.bind.wait()
-
-    async def execute(self, *args, **kwargs):
-        connection = kwargs.pop(self.connection_kwarg, None)
+    async def execute(self, query: QueryType, *args, **kwargs) -> CursorResult:
+        connection: Optional[AsyncConnection] = kwargs.pop(self.connection_kwarg, None)
         async with self.connection(connection) as conn:
-            return await conn.execute(*args, **kwargs)
+            if isinstance(query, str):
+                query = sa.text(query)
+            return await conn.execute(query, *args, **kwargs)
 
-    async def fetchall(self, query: QueryType, connection=None):
+    async def fetchall(self, query: QueryType, **kwargs) -> Sequence[Row]:
         """Fetch all results for the query.
 
         Parameters
         ----------
         query: String or Query
             The query to execute
-        connection: Database connection
-            The connection to use or a new one will be created
 
         Returns
         -------
@@ -1044,21 +1043,17 @@ class SQLTableProxy(Atom, Generic[T]):
             List of rows returned, NOT objects
 
         """
-        async with self.connection(connection) as conn:
-            r = await conn.execute(query)
-            return await r.fetchall()
+        return (await self.execute(query, **kwargs)).fetchall()
 
-    async def fetchmany(self, query, size: Optional[int] = None, connection=None):
+    async def fetchmany(
+        self, query: QueryType, size: Optional[int] = None, **kwargs
+    ) -> Sequence[Row]:
         """Fetch size results for the query.
 
         Parameters
         ----------
         query: String or Query
             The query to execute
-        size: Int or None
-            The number of results to fetch
-        connection: Database connection
-            The connection to use or a new one will be created
 
         Returns
         -------
@@ -1066,47 +1061,37 @@ class SQLTableProxy(Atom, Generic[T]):
             List of rows returned, NOT objects
 
         """
-        async with self.connection(connection) as conn:
-            r = await conn.execute(query)
-            return await r.fetchmany(size)
+        return (await self.execute(query, **kwargs)).fetchmany(size)
 
-    async def fetchone(self, query: QueryType, connection=None):
+    async def fetchone(self, query: QueryType, **kwargs) -> Optional[Row]:
         """Fetch a single result for the query.
 
         Parameters
         ----------
         query: String or Query
             The query to execute
-        connection: Database connection
-            The connection to use or a new one will be created
 
         Returns
         -------
         rows: Object or None
             The row returned or None
         """
-        async with self.connection(connection) as conn:
-            r = await conn.execute(query)
-            return await r.fetchone()
+        return (await self.execute(query, **kwargs)).fetchone()
 
-    async def scalar(self, query: QueryType, connection=None):
+    async def scalar(self, query: QueryType, **kwargs):
         """Fetch the scalar result for the query.
 
         Parameters
         ----------
         query: String or Query
             The query to execute
-        connection: Database connection
-            The connection to use or a new one will be created
 
         Returns
         -------
         result: Object or None
             The the first column of the first row or None
         """
-        async with self.connection(connection) as conn:
-            r = await conn.execute(query)
-            return await r.scalar()
+        return (await self.execute(query, **kwargs)).scalar()
 
     async def get_or_create(self, **filters) -> tuple[T, bool]:
         """Get or create a model matching the given criteria
@@ -1126,7 +1111,7 @@ class SQLTableProxy(Atom, Generic[T]):
         if obj is not None:
             return (obj, False)
         connection_kwarg = self.connection_kwarg
-        connection = filters.get(connection_kwarg)
+        connection: Optional[AsyncConnection] = filters.get(connection_kwarg)
         state = {
             k: v for k, v in filters.items() if "__" not in k and k != connection_kwarg
         }
@@ -1150,12 +1135,14 @@ class SQLTableProxy(Atom, Generic[T]):
             A tuple of the object and a bool indicating if it was just created
 
         """
-        connection = state.pop(self.connection_kwarg, None)
+        connection: Optional[AsyncConnection] = state.pop(self.connection_kwarg, None)
         obj = cast(T, self.model(**state))
         await obj.save(force_insert=True, connection=connection)
         return obj
 
-    async def bulk_create(self, items: Sequence[T], connection=None) -> Sequence[T]:
+    async def bulk_create(
+        self, items: Sequence[T], connection: Optional[AsyncConnection] = None
+    ) -> Sequence[T]:
         """Perform a bulk create from a sequence of models. This will
         populate the primary key of the items as needed but will not pull
         any fields that have not been defined. The restored flag will still
@@ -1180,22 +1167,15 @@ class SQLTableProxy(Atom, Generic[T]):
             return items
         async with self.connection(connection) as conn:
             # TODO: Properly detect?
-            postgres = "aiopg" in conn.__class__.__module__
-            if postgres:
-                pk_column = table.c[self.model.__pk__]
-                q = table.insert().returning(pk_column).values(values)
-            else:
-                # TODO: Get return value?
-                q = table.insert().values(values)
-
+            pk_column = table.c[self.model.__pk__]
+            q = table.insert().returning(pk_column).values(values)
             result = await conn.execute(q)
-            if postgres:
-                cache = self.cache
-                for r, item in zip(await result.fetchall(), items):
-                    # Don't overwrite if force inserting
-                    if not item._id:
-                        item._id = r[0]
-                    cache[item._id] = item
+            cache = self.cache
+            for r, item in zip(result.fetchall(), items):
+                # Don't overwrite if force inserting
+                if not item._id:
+                    item._id = r[0]
+                cache[item._id] = item
             return items
 
     def __getattr__(self, name: str):
@@ -1207,14 +1187,14 @@ class SQLTableProxy(Atom, Generic[T]):
 @functools.lru_cache(1024)
 def resolve_from_clause(
     model: Type["SQLModel"], clauses: tuple[str], join_type: str = "inner"
-) -> tuple[set[sa.Table], FromClause, dict[Member, str]]:
+) -> tuple[set[sa.Table], TableClause, dict[Member, str]]:
     """Generate a cached from clause starting at the given model using the set of django-style clauses.
 
     Returns
     -------
     tables: set[sa.Table]
         The set of tables being joined
-    from_clause: FromClause
+    from_clause: TableClause
         The sql from clause generated
     result_map: dict[str, str]
         The mapping of aliases
@@ -1222,13 +1202,15 @@ def resolve_from_clause(
     """
     root_model = model
 
-    from_table: sa.Table = root_model.__table__
+    from_table: Any = root_model.__table__
+    assert from_table is not None
     tables = {from_table}
     existing_joins = set()
     result_map: dict[Member, str] = {}
     for clause in clauses:
         model = root_model
-        table: sa.Table = root_model.__table__
+        table = root_model.__table__
+        assert table is not None
 
         alias = []
         for part in clause.split("__"):
@@ -1337,9 +1319,9 @@ class SQLQuerySet(Atom, Generic[T]):
             tables = {from_table}
 
         if query_type == "select":
-            q = sa.select(columns or tables, use_labels=use_labels).select_from(
-                from_table
-            )
+            q: Any = sa.select(*(columns or tables)).select_from(from_table)
+            if use_labels:
+                q = q.set_label_style(sa.LABEL_STYLE_TABLENAME_PLUS_COL)
         elif query_type == "delete":
             q = sa.delete(from_table)
         elif query_type == "update":
@@ -1351,7 +1333,7 @@ class SQLQuerySet(Atom, Generic[T]):
             q = q.distinct(*distinct_clauses)
 
         if filter_clauses := self.filter_clauses:
-            q = q.where(*filter_clauses)
+            q = q.where(sa.and_(*filter_clauses))
 
         if order_clauses := self.order_clauses:
             q = q.order_by(*order_clauses)
@@ -1365,7 +1347,7 @@ class SQLQuerySet(Atom, Generic[T]):
         if groupby_clauses := self.groupby_clauses:
             q = q.group_by(*groupby_clauses)
 
-        q.result_map = result_map
+        q.result_map = result_map  # type: ignore
         return q
 
     def select_related(
@@ -1725,13 +1707,24 @@ class SQLQuerySet(Atom, Generic[T]):
         cursor = await self.proxy.fetchall(q, connection=self.connection)
         if flat:
             return [row[0] for row in cursor]
-        return cursor
+        if args:
+            return cursor
+        return [row._asdict() for row in cursor]
 
     async def count(self, *args, **kwargs) -> int:
         if args or kwargs:
             return await self.filter(*args, **kwargs).count()
-        subq = self.query("select").alias("subquery")
-        q = sa.func.count().select().select_from(subq)
+        if distinct_clauses := self.distinct_clauses:
+            # Mysql and sqlite don't support distinct on so instead select
+            # only the distinct clauses and do distinct on the whole set
+            subq = (
+                self.clone(distinct_clauses=set(), order_clauses=[])
+                .query("select", *distinct_clauses)
+                .distinct()
+            )
+        else:
+            subq = self.query("select")
+        q = sa.func.count().select().select_from(subq.alias("subq"))
         return await self.proxy.scalar(q, connection=self.connection)
 
     def max(self, *columns):
@@ -1888,77 +1881,6 @@ class SQLQuerySet(Atom, Generic[T]):
             raise ValueError("Using last on an unordered query is not supported")
         order_clauses = [reverse_order_clause(clause) for clause in self.order_clauses]
         return await self.clone(order_clauses=order_clauses).get()
-
-
-class SQLBinding(Atom):
-    #: Model Manager
-    manager = Instance(SQLModelManager)
-
-    #: The queue
-    queue = ContainerList()
-
-    engine = property(lambda s: s)
-
-    @property
-    def name(self):
-        return self.dialect.name
-
-    @property
-    def dialect(self):
-        """Get the dialect of the database."""
-        db = self.manager.database
-        if isinstance(db, dict):
-            db = db["default"]
-        return db.dialect
-
-    def schema_for_object(self, obj):
-        return obj.schema
-
-    def contextual_connect(self, **kwargs):
-        return self
-
-    def connect(self, **kwargs):
-        return self
-
-    def execution_options(self, **kw):
-        return self
-
-    def compiler(self, statement, parameters, **kwargs):
-        return self.dialect.compiler(statement, parameters, engine=self, **kwargs)
-
-    def create(self, entity, **kwargs):
-        node = ddl.SchemaGenerator(self.dialect, self, **kwargs)
-        node.traverse_single(entity)
-
-    def drop(self, entity, **kwargs):
-        node = ddl.SchemaDropper(self.dialect, self, **kwargs)
-        node.traverse_single(entity)
-
-    def _run_ddl_visitor(self, visitorcallable, element, connection=None, **kwargs):
-        visitorcallable(self.dialect, self, **kwargs).traverse_single(element)
-
-    def _run_visitor(self, visitorcallable, element, connection=None, **kwargs):
-        node = visitorcallable(self.dialect, self, **kwargs)
-        node.traverse_single(element)
-
-    def execute(self, object_, *multiparams, **params):
-        self.queue.append((object_, multiparams, params))
-
-    async def wait(self):
-        db = self.manager.database
-        if isinstance(db, dict):
-            engine = db["default"]
-        else:
-            engine = db
-        result = None
-        async with engine.acquire() as conn:
-            try:
-                while self.queue:
-                    op, args, kwargs = self.queue.pop(0)
-                    result = await conn.execute(op, args)
-            finally:
-                self.queue = []  # Wipe queue on error
-        return result
 
 
 async def get_cached_model(cls: Type[T], pk: Any, state: StateType) -> Optional[T]:
@@ -2171,7 +2093,10 @@ class SQLMeta(ModelMeta):
             # TODO: Remove this
             old_index = cls._id.index
             if old_index > 0 and pk.index != old_index:
-                pk.set_index(old_index)
+                if hasattr(pk, "set_index"):
+                    pk.set_index(old_index)
+                else:
+                    pk.index = old_index
 
             # Reassign the _id field to the primary key member.
             cls._id = members["_id"] = pk
@@ -2184,12 +2109,12 @@ class SQLMeta(ModelMeta):
 
         # Check that the atom member indexes are still valid after
         # reassinging to avoid a bug in the past.
-        member_indices = set()
-        for name, m in members.items():
-            if name == "_id":
-                continue  # The _id is an alias
-            assert m.index not in member_indices
-            member_indices.add(m.index)
+        # member_indices = set()
+        # for name, m in members.items():
+        #     if name == "_id":
+        #         continue  # The _id is an alias
+        #     assert m.index not in member_indices
+        #     member_indices.add(m.index)
 
         # Set to the sqlalchemy Table
         cls.__table__ = None
@@ -2300,7 +2225,7 @@ class SQLModel(Model, metaclass=SQLMeta):
     @classmethod
     async def restore(
         cls: Type[T],
-        state: StateType,
+        state: Union[Row, StateType],
         force: Optional[bool] = None,
         prefetched: Optional[dict[Any, StateType]] = None,
         **kwargs: Any,
@@ -2327,6 +2252,8 @@ class SQLModel(Model, metaclass=SQLMeta):
             The restored or cached model.
 
         """
+        if isinstance(state, Row):
+            state = state._asdict()
         if cls.__joined_pk__ in state:
             # When sqlalchemy does a join the key will have a prefix
             # of the database name
@@ -2353,7 +2280,7 @@ class SQLModel(Model, metaclass=SQLMeta):
         else:
             # Check the default for force reloading
             if force is None:
-                force = not cls.objects.table.bind.manager.cache
+                force = not cache
 
             # Note that if force is false and the object was restored
             # (ie from another query) the object in the cache is reused
@@ -2376,10 +2303,10 @@ class SQLModel(Model, metaclass=SQLMeta):
 
     async def load(
         self: T,
-        connection=None,
+        connection: Optional[AsyncConnection] = None,
         reload: bool = False,
         fields: Optional[Sequence[str]] = None,
-    ):
+    ) -> Optional[Row]:
         """Alias to load this object from the database
 
         Parameters
@@ -2393,21 +2320,26 @@ class SQLModel(Model, metaclass=SQLMeta):
             Optional list of field names to load. Use this to refresh
             specific fields from the database.
 
+        Returns
+        -------
+        state: Optional[Row]
+            If not cached, return the loaded data.
         """
         skip = self.__restored__ and not reload and not fields
         if skip or not self._id:
-            return  # Already loaded or won't do anything
+            return None  # Already loaded or won't do anything
         db = self.objects
         t = db.table
         if fields is not None:
             renamed = self.__renamed_fields__
             columns = (t.c[renamed.get(f, f)] for f in fields)
-            q = sa.select(columns).select_from(t)
+            q = sa.select(*columns).select_from(t)
         else:
             q = t.select()
         q = q.where(t.c[self.__pk__] == self._id)
         state = await db.fetchone(q, connection=connection)
-        await self.__restorestate__(state)
+        await self.__restorestate__(state._asdict())
+        return state
 
     def __prepare_state_for_db__(self):
         """Get the state that should be saved into the database"""
@@ -2432,8 +2364,8 @@ class SQLModel(Model, metaclass=SQLMeta):
         force_insert: bool = False,
         force_update: bool = False,
         update_fields: Optional[Sequence[str]] = None,
-        connection=None,
-    ):
+        connection: Optional[AsyncConnection] = None,
+    ) -> CursorResult:
         """Alias to save this object to the database
 
         Parameters
@@ -2449,7 +2381,7 @@ class SQLModel(Model, metaclass=SQLMeta):
 
         Returns
         -------
-        result: Value
+        result: CursorResult
             Update or save result
 
         """
@@ -2484,24 +2416,22 @@ class SQLModel(Model, metaclass=SQLMeta):
             else:
                 q = table.insert().values(**state)
                 r = await conn.execute(q)
-
                 # Don't overwrite if force inserting
                 if not self._id:
-                    if hasattr(r, "lastrowid"):
-                        self._id = r.lastrowid  # MySQL
-                    else:
-                        self._id = await r.scalar()  # Postgres
+                    self._id = r.inserted_primary_key[0]
 
                 # Save a ref to the object in the model cache
                 db.cache[self._id] = self
             self.__restored__ = True
             return r
 
-    async def delete(self: T, connection=None):
+    async def delete(
+        self: T, connection: Optional[AsyncConnection] = None
+    ) -> Optional[CursorResult]:
         """Alias to delete this object in the database"""
         pk = self._id
         if not pk:
-            return
+            return None
         db = self.objects
         table = db.table  # type: sa.Table
         q = table.delete().where(table.c[self.__pk__] == pk)

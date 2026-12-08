@@ -214,3 +214,32 @@ async def test_json_restore_error():
         and restore_error.cls is Rectangle
         and isinstance(restore_error.exc, TypeError)
     )
+
+
+async def test_save_restore_instance_subclass(caplog):
+    """ """
+
+    class BaseData(JSONModel):
+        __model__ = "item.BaseData"
+        name = Str()
+
+    class Item(JSONModel):
+        data = Instance(BaseData)
+
+    class CustomData(BaseData):
+        __model__ = "item.CustomData"
+        value = Str()
+
+    class InvalidData(JSONModel):
+        __model__ = "item.InvalidData"
+        value = Str()
+
+    obj = Item(data=CustomData(name="tag", value="abc"))
+    state = obj.__getstate__()
+    assert state["data"]["__model__"] == CustomData.__model__
+
+    del obj
+    obj = await Item.restore(state)
+    assert isinstance(obj.data, CustomData)
+    assert obj.data.name == "tag"
+    assert obj.data.value == "abc"
