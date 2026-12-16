@@ -1,29 +1,51 @@
 import asyncio
 
 import pytest
-from test_sql import Image, Page, db, reset_tables
+from test_sql import Image, Page, User, db, reset_tables, sa
 
 assert db  # fix flake8
 
 
-@pytest.mark.benchmark(group="sql-create")
-def test_benchmark_create(db, benchmark):
+@pytest.mark.benchmark(group="sql-crud")
+def test_benchmark_model_create(db, benchmark):
     loop = asyncio.get_event_loop()
     loop.run_until_complete(reset_tables(Image))
 
-    async def create_images():
-        for i in range(100):
-            await Image.objects.create(
-                name=f"Image {i}",
-                path=f"/media/some/path/{i}",
-                alpha=i % 255,
-                # size=(320, 240),
-                data=b"12345678",
-                metadata={"tag": "sunset"},
-            )
+    async def action():
+        await Image.objects.create(
+            name="Image",
+            path="/media/some/path/",
+            alpha=255,
+            data=b"12345678",
+            metadata={"tag": "sunset"},
+        )
 
     def run():
-        loop.run_until_complete(create_images())
+        loop.run_until_complete(action())
+
+    benchmark(run)
+
+
+@pytest.mark.benchmark(group="sql-crud")
+def test_benchmark_model_update(db, benchmark):
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(reset_tables(User, Page))
+
+    author = User(name="test")
+    loop.run_until_complete(author.save())
+    page = Page(title="Hello", author=author)
+    loop.run_until_complete(page.save())
+
+    i = 0
+
+    async def update():
+        nonlocal i
+        i += 1
+        page.visits += 1
+        await page.save()
+
+    def run():
+        loop.run_until_complete(update())
 
     benchmark(run)
 
@@ -90,7 +112,7 @@ def test_benchmark_get_raw(db, benchmark):
     async def task():
         async with Image.objects.connection() as conn:
             cursor = await conn.execute(q)
-            row = await cursor.fetchone()
+            row = cursor.fetchone()
             image = await Image.restore(row)
             assert image.name == "Image 0"
 
@@ -103,12 +125,13 @@ def test_benchmark_get_raw_str(db, benchmark):
     loop = asyncio.get_event_loop()
     images = prepare_benchmark(n=1)
     assert images
-    q = str(Image.objects.filter(name="Image 0").query("select"))
+    query = Image.objects.filter(name="Image 0").query("select")
+    q = sa.text(str(query.compile(db, compile_kwargs={"literal_binds": True})))
 
     async def task():
         async with Image.objects.connection() as conn:
             cursor = await conn.execute(q, {"name_1": "Image 0"})
-            row = await cursor.fetchone()
+            row = cursor.fetchone()
             image = await Image.restore(row)
             assert image.name == "Image 0"
 
@@ -127,7 +150,7 @@ def test_benchmark_get_raw_cached(db, benchmark):
     async def task():
         async with Image.objects.connection() as conn:
             cursor = await conn.execute(q)
-            row = await cursor.fetchone()
+            row = cursor.fetchone()
             image = await Image.restore(row)
             assert image.name == "Image 0"
 
@@ -144,7 +167,7 @@ def test_benchmark_get_raw_row(db, benchmark):
     async def task():
         async with Image.objects.connection() as conn:
             cursor = await conn.execute(q)
-            row = await cursor.fetchone()
+            row = cursor.fetchone()._asdict()
             assert row["name"] == "Image 0"
             # No restore
 
@@ -190,7 +213,7 @@ def test_benchmark_filter_raw(db, benchmark):
     async def task():
         async with Image.objects.connection() as conn:
             cursor = await conn.execute(q)
-            results = [await Image.restore(row) for row in await cursor.fetchall()]
+            results = [await Image.restore(row) for row in cursor.fetchall()]
             assert len(results) == 996
 
     benchmark(lambda: loop.run_until_complete(task()))
@@ -208,7 +231,7 @@ def test_benchmark_filter_raw_cached(db, benchmark):
     async def task():
         async with Image.objects.connection() as conn:
             cursor = await conn.execute(q)
-            results = [await Image.restore(row) for row in await cursor.fetchall()]
+            results = [await Image.restore(row) for row in cursor.fetchall()]
             assert len(results) == 996
 
     benchmark(lambda: loop.run_until_complete(task()))
@@ -226,7 +249,7 @@ def test_benchmark_filter_raw_row(db, benchmark):
         async with Image.objects.connection() as conn:
             cursor = await conn.execute(q)
             # No restore
-            results = [row for row in await cursor.fetchall()]
+            results = cursor.fetchall()
             assert len(results) == 996
 
     benchmark(lambda: loop.run_until_complete(task()))

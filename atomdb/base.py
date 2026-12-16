@@ -501,9 +501,8 @@ class RestoreError(Exception):
         self.exc = e
 
     def __str__(self):
-        return (
-            f"Error restoring '{self.field}' on object of type {self.cls}: {self.exc}"
-        )
+        tb = "".join(traceback.format_exception(self.exc))
+        return f"Error restoring '{self.field}' on object of type {self.cls}:\n{tb}"
 
 
 def generate_restorestate(cls: Type["Model"]) -> RestoreStateFn:
@@ -524,11 +523,6 @@ def generate_restorestate(cls: Type["Model"]) -> RestoreStateFn:
     # seems to be faster than using get
     template = [
         "async def __restorestate__(self, state, scope=None):",
-        "if '__model__' in state and state['__model__'] != self.__model__:",
-        "    name = state['__model__']",
-        "    raise ValueError(",
-        "        f'Trying to use {name} state for {self.__model__} object'",
-        "    )",
         "if '__ref__' in state and state['__ref__'] is not None:",
         "    scope = scope or {}",
         "    scope[state['__ref__']] = self",
@@ -671,6 +665,8 @@ class ModelMeta(AtomMeta):
         # when restoring
         if "__model__" not in dct:
             cls.__model__ = f"{cls.__module__}.{cls.__name__}"
+        # Add the model into the registry
+        cls.serializer.registry[cls.__model__] = cls
 
         # Generate optimized get and restore functions
         # Some general testing indicates this improves getstate by about 2x
@@ -857,9 +853,6 @@ class JSONSerializer(ModelSerializer):
     async def get_object_state(self, obj: Any, state: StateType, scope: ScopeType):
         """State should be contained in the dict"""
         return state
-
-    def _default_registry(self) -> dict[str, Type[Model]]:
-        return {m.__model__: m for m in find_subclasses(JSONModel)}
 
 
 class JSONModel(Model):

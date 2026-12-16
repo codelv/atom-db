@@ -1,6 +1,4 @@
-import asyncio
 import gc
-import logging
 import os
 import random
 import re
@@ -29,25 +27,22 @@ if "DATABASE_URL" not in os.environ:
     )
 
 DATABASE_URL = os.environ["DATABASE_URL"]
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://")
+if DATABASE_URL.startswith("mysql://"):
+    DATABASE_URL = DATABASE_URL.replace("mysql://", "mysql+asyncmy://")
+if DATABASE_URL.startswith("sqlite://"):
+    DATABASE_URL = DATABASE_URL.replace("sqlite://", "sqlite+aiosqlite://")
 
+IS_POSTGRES = DATABASE_URL.startswith("postgres")
 IS_MYSQL = DATABASE_URL.startswith("mysql")
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 try:
     import sqlalchemy as sa
-
-    if IS_MYSQL:
-        from pymysql.err import IntegrityError
-    elif IS_SQLITE:
-        # logging.getLogger("aiosqlite").setLevel(logging.DEBUG)
-        logging.getLogger("aiosqlite.sa").setLevel(logging.DEBUG)
-        from aiosqlite import IntegrityError
-    else:
-        from psycopg2.errors import UniqueViolation as IntegrityError
+    from sqlalchemy.ext.asyncio import create_async_engine
 except ImportError as e:
-    pytest.skip(
-        f"aiomysql, aisosqlite, aiopg not available {e}", allow_module_level=True
-    )
+    pytest.skip(f"sqlalchemy async is not available {e}", allow_module_level=True)
 
 from atomdb.sql import (  # noqa: E402
     JSONModel,
@@ -263,7 +258,7 @@ class Node(SQLModel):
 class NodeType(SQLModel):
     id = Int().tag(primary_key=True)
     name = Str().tag(length=10)
-    # This creates a cyclical FK
+    # This creates a cyclical FK which requires use_alter=True
     default_node = Instance(Node).tag(use_alter=True, ondelete="SET NULL")
 
 
@@ -395,24 +390,8 @@ def test_table_subclass():
 
 
 async def reset_tables(*models):
-    ignore_list = ("Unknown table", "does not exist", "no such table", "doesn't exist")
     for Model in models:
-        try:
-            await Model.objects.drop_alter_foreign_keys()
-        except Exception as e:
-            msg = str(e)
-            if not any(it in msg for it in ignore_list):
-                raise  # Unexpected error
-    for Model in models:
-        try:
-            await Model.objects.drop_table()
-        except Exception as e:
-            msg = str(e)
-            if not any(it in msg for it in ignore_list):
-                raise  # Unexpected error
-        await Model.objects.create_table()
-    for Model in models:
-        await Model.objects.create_alter_foreign_keys()
+        await Model.objects.create_table(checkfirst=True)
 
 
 @pytest.fixture
@@ -421,56 +400,32 @@ async def db():
         m = re.match(r"(.+)://(.+)", DATABASE_URL)
         assert m, "DATABASE_URL is an invalid format"
         schema, db = m.groups()
-        params = dict(database=db)
     else:
         m = re.match(r"(.+)://(.+):(.*)@(.+):(\d+)/(.+)", DATABASE_URL)
         assert m, "DATABASE_URL is an invalid format"
         schema, user, pwd, host, port, db = m.groups()
-        params = dict(host=host, port=int(port), user=user, password=pwd)
 
-    if schema == "mysql":
-        from aiomysql import connect
-        from aiomysql.sa import create_engine
-    elif schema == "postgres":
-        from aiopg import connect
-        from aiopg.sa import create_engine
-    elif schema == "sqlite":
-        from aiosqlite import connect
-        from aiosqlite.sa import create_engine
-    else:
-        raise ValueError("Unsupported database schema: %s" % schema)
-
-    if schema == "mysql":
-        params["autocommit"] = True
-
-    params["loop"] = asyncio.get_running_loop()
-
-    if schema == "sqlite":
-        params["isolation_level"] = None  # autocommit
-        if os.path.exists(db):
-            os.remove(db)
-    else:
-        if schema == "postgres":
-            params["database"] = "postgres"
-
-        async with connect(**params) as conn:
-            async with conn.cursor() as c:
-                # WARNING: Not safe
-                await c.execute("DROP DATABASE IF EXISTS %s;" % db)
-                await c.execute("CREATE DATABASE %s;" % db)
-
-    if schema == "mysql":
-        params["db"] = db
-    elif schema == "postgres":
-        params["database"] = db
-
+    params = {
+        "url": DATABASE_URL,
+    }
     if os.environ.get("ECHO", "").lower() == "true":
         params["echo"] = True
+    engine = create_async_engine(**params)
+    mgr = SQLModelManager.instance()
+    mgr.database = {"default": engine}
+    try:
+        # Reset the whole database
+        from sqlalchemy import MetaData
 
-    async with create_engine(**params) as engine:
-        mgr = SQLModelManager.instance()
-        mgr.database = {"default": engine}
+        metadata = MetaData()
+        async with engine.begin() as conn:
+            await conn.run_sync(metadata.reflect)
+            await conn.run_sync(metadata.drop_all)
+            await conn.run_sync(mgr.metadata.create_all)
+
         yield engine
+    finally:
+        await engine.dispose()
 
 
 def test_query_ops_valid():
@@ -484,7 +439,13 @@ def test_query_ops_valid():
 
 
 async def test_drop_create_table(db):
-    await reset_tables(User)
+    class Dummy(SQLModel):
+        id = Int().tag(primary_key=True)
+
+    await Dummy.objects.create_table()
+    dummy = await Dummy.objects.create()
+    assert dummy == (await Dummy.objects.get())
+    await Dummy.objects.drop_table()
 
 
 async def test_simple_save_restore_delete(db):
@@ -533,6 +494,9 @@ async def test_query(db):
             name=f"name-{i}", email="email-{i}@example.com", age=20, active=True
         )
         await user.save()
+
+    n = await User.objects.count()
+    assert n == 10
 
     for user in await User.objects.all():
         print(user)
@@ -1129,7 +1093,6 @@ async def test_query_related_values(db):
     assert sum(sizes) == 99
 
 
-@pytest.mark.skipif(IS_MYSQL, reason="Distinct and count doesn't work")
 async def test_query_distinct(db):
     await reset_tables(User)
     # Create second user
@@ -1187,8 +1150,9 @@ async def test_create(db):
     assert job and job._id
 
     # DB should enforce unique ness
-    with pytest.raises(IntegrityError):
+    with pytest.raises(Exception) as excinfo:
         await Job.objects.create(name=job.name)
+    assert "integrity" in excinfo.exconly().lower()
 
 
 async def test_bulk_create(db):
@@ -1411,12 +1375,17 @@ async def test_column_rename(db):
     table = Email.objects.table
     q = table.select().where(table.c.to == e.to)
     row = await Email.objects.fetchone(q)
-    assert row["from"] == e.from_, "Column rename failed"
+    assert row._asdict()["from"] == e.from_, "Column rename failed"
 
     # Check with use labels
-    q = table.select(use_labels=True).where(table.c.to == e.to)
+    q = (
+        table.select()
+        .where(table.c.to == e.to)
+        .set_label_style(sa.LABEL_STYLE_TABLENAME_PLUS_COL)
+    )
     row = await Email.objects.fetchone(q)
-    assert row[f"{table.name}_from"] == e.from_, "Column rename failed"
+
+    assert row._asdict()[f"{table.name}_from"] == e.from_, "Column rename failed"
 
     # Restoring a renamed column needs to work
     restored = await Email.objects.get(to=e.to)
@@ -1438,7 +1407,11 @@ async def test_query_many_to_one(db):
             await role.save()
 
     loaded = []
-    q = Job.objects.table.join(JobRole.objects.table).select(use_labels=True)
+    q = (
+        Job.objects.table.join(JobRole.objects.table)
+        .select()
+        .set_label_style(sa.LABEL_STYLE_TABLENAME_PLUS_COL)
+    )
 
     print(q)
 
@@ -1714,6 +1687,7 @@ async def test_relation_many_to_many_save(db):
     assert (await EmailTag.objects.count()) == 2
 
 
+@pytest.mark.skipif(IS_SQLITE, reason="Not supported on SQLite")
 async def test_cyclical_foreign_keys(db):
     await reset_tables(NodeType, Node)
 
@@ -1743,6 +1717,7 @@ async def test_cyclical_foreign_keys(db):
     del link_node
     NodeType.objects.cache.clear()
     Node.objects.cache.clear()
+    assert (await Node.objects.filter(type__name="link").count()) == 1
     link_node = await NodeType.objects.select_related(
         "default_node", outer_join=True
     ).get(name="link")

@@ -1,3 +1,9 @@
+# 0.9.0
+
+- **breaking** Update to use sqlalchemy 2
+- SQLModelManager database must be a sqlalchemy's AsyncEngine
+- Any calls that used execute, fetchall, fetchone, etc now return sqlalchemy equivalents.
+
 # 0.8.5
 
 - Fix error that would occur when restoring optional Typed member with no value

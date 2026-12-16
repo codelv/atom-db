@@ -113,10 +113,6 @@ async def test_model():
     with pytest.raises(NotImplementedError):
         await m.delete()
 
-    with pytest.raises(ValueError):
-        state = {"__model__": "not.this.Model"}
-        await AbstractModel.restore(state)
-
     # Old state fields do not blow up
     state = m.__getstate__()
     state["removed_field"] = "no-longer-exists"

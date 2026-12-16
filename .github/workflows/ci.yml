@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.12', '3.13', '3.14', '3.15']
     services:
       postgres:
         image: postgres
@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
-        run: pip install -U aiopg 'sqlalchemy<1.5' codecov pytest pytest-benchmark pytest-cov pytest-asyncio
+        run: pip install -U sqlalchemy[asyncio] asyncpg codecov pytest pytest-benchmark pytest-cov pytest-asyncio
       - name: Install atom-db
         run: pip install -e ./
       - name: Run tests
@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.12', '3.13', '3.14', '3.15']
     services:
       mariadb:
         image: mariadb:latest
@@ -63,12 +63,34 @@ jobs:
             --health-retries=3
     steps:
       - uses: actions/checkout@v6
+      - name: Setup pmysqlython ${{ matrix.python-version}}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: pip install -U sqlalchemy[asyncio] asyncmy codecov pytest pytest-benchmark pytest-cov pytest-asyncio
+      - name: Install atom-db
+        run: pip install -e ./
+      - name: Run tests
+        run: pytest -v tests --cov atomdb --cov-report xml --asyncio-mode auto
+      - name: Coverage
+        run: codecov
+  test-sqlite:
+    runs-on: ubuntu-latest
+    env:
+        DATABASE_URL: 'sqlite:///test_atomdb.db'
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@v6
       - name: Setup python ${{ matrix.python-version}}
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
-        run: pip install -U aiomysql 'sqlalchemy<1.4' codecov pytest pytest-benchmark pytest-cov pytest-asyncio
+        run: pip install -U sqlalchemy[asyncio] aiosqlite codecov pytest pytest-benchmark pytest-cov pytest-asyncio
       - name: Install atom-db
         run: pip install -e ./
       - name: Run tests
@@ -82,7 +104,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.12', '3.13', '3.14', '3.15']
 
     services:
       mongodb:
@@ -107,7 +129,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.12', '3.13', '3.14', '3.15']
     steps:
       - uses: actions/checkout@v6
       - name: Setup python ${{ matrix.python-version}}
@@ -115,7 +137,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
-        run: pip install -U motor aiopg aiomysql 'sqlalchemy<2' mypy black isort flake8
+        run: pip install -U motor asyncpg asyncmy sqlalchemy[asyncio] mypy black isort flake8
       - name: Run checks
         run: |
             isort atomdb tests --check --diff
