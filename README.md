@@ -17,7 +17,7 @@ but has been pulled out to a separate package.
 
 ### Overview
 
-- Supports MySQL and Postgres (requires `sqlalchemy<2`)
+- Supports MySQL, Postgres, and SQLite (via sqlalchemy)
 - Uses django like queries or raw sqlalchemy queries
 - Works with alembic database migrations
 - Supports MongoDB using motor
@@ -31,7 +31,7 @@ created for each subclass.
 
 Serialization and deserialization is done with `Model.serializer`.
 
-> Note: As of 0.3.11 serialization can be customizer per member by tagging the
+> Note: As of 0.3.11 serialization can be customized per member by tagging the
 member with a `flatten` or `unflatten` which should be a async callable which
 accepts the value and scope.
 
@@ -40,14 +40,68 @@ the database. This can be customized if needed using
 `__restorestate__` and `__getstate__`.
 
 
-# MySQL and Postgres support
+# SQL support
 
-You can use atom-db to save and restore atom subclasses to MySQL and Postgres.
+You can use atom-db to save and restore atom subclasses to and from sqlalchemy supported databases (eg MySQL, Postgres, and SQLite).
 
 Just define models using atom members, but subclass the `SQLModel` and atom-db
 will convert the builtin atom members of your model to sqlalchemy table columns
 and create a `sqlalchemy.Table` for your model.
 
+#### Database setup
+
+Before accessing the DB you must assign an AsyncEngine to the manager's
+`database` member.
+
+```python
+import os
+from atomdb.sql import SQLModelManager
+
+DATABASE_URL = os.environ.get('MYSQL_URL')
+
+async def setup_database():
+    # Create the engine is just a wrapper over
+    # sqlalchemy's create_async_engine
+    engine = mgr.create_engine(url=DATABASE_URL)
+
+    mgr = SQLModelManager.instance()
+    mgr.database = engine
+    # Create all tables
+    async with engine.begin() as conn:
+        await conn.run_sync(mgr.metadata.create_all)
+
+```
+
+This engine will then be used by the manager to execute queries.  You can
+retrieve the database engine from any Model by using `Model.objects.engine`.
+
+###### Multiple databases
+
+If you need to use more than one database setup looks like this.
+
+```python
+
+# Multiple databases
+mgr = SQLModelManager.instance()
+mgr.database = {
+    'default': mgr.create_engine(url=DATABASE_URL),
+    'other': mgr.create_engine(url=OTHER_DATABASE_URL),
+}
+
+```
+
+To specify which database is used, you can either use the `__database__` class field
+or specify it as the `db_name` on the model Meta.
+
+```python
+
+class ExternalData(SQLModel):
+
+    # ... fields
+    class Meta:
+        db_name = 'other'
+        db_table = 'external_data'
+```
 
 ### Customizing table creation
 
@@ -65,7 +119,6 @@ If you have a custom member, you can define a `def get_column(self, model)`
 or `def get_column_type(self, model)` method to create the table column for the
 given model.
 
-
 ##### Primary keys
 
 You can tag a member with `primary_key=True` to make it the pk. If no member
@@ -75,13 +128,13 @@ attribute of the class to get the name of the primary key member.
 
 ##### Table metadata
 
-Like in Django a nested `Meta` class  can be added to specify the `db_name`,
+Like in Django a nested `Meta` class  can be added to specify the `db_name`, `db_table`,
 `unique_together`, `composite indexes` and `constraints`.
 
-If no `db_name` is specified on a Meta class, the table name defaults the what
+If no `db_table` is specified on a Meta class, the table name defaults the what
 is set in the `__model__` member. This defaults to the qualname of the class,
-eg `myapp.SomeModel`.
-
+eg `myapp.SomeModel`. If no `db_name` is specified it uses "default" if there
+are multiple databases or the single database.
 
 ```python
 
@@ -92,8 +145,6 @@ class SomeModel(SQLModel):
         db_table = 'custom_table_name'
 
 ```
-
-
 
 `composite indexes` must be a list of each composite index description. See [sqlachemy's Index](https://docs.sqlalchemy.org/en/14/core/constraints.html#sqlalchemy.schema.Index) for index tuple description.
 
@@ -114,7 +165,7 @@ In the exemple above, two composite indexes are created. The first is on columns
 
 ##### Table creation / dropping
 
-Once your tables are defined as atom models, create and drop tables using
+Once your tables are defined as atom models, create and drop single tables using
  `create_table` and `drop_table` of `Model.objects` respectively For example:
 
 ```python
@@ -134,7 +185,6 @@ await User.objects.drop_table()
 # Create the user table
 await User.objects.create_table()
 
-
 ```
 
 The `mgr.create_tables()` method will create the sqlalchemy tables for each
@@ -150,73 +200,6 @@ Once the tables are created, they are accessible via `Model.objects.table`.
 > Note: The sqlachemy table is also assigned to the `__table__` attribute of
 each model class, however this will not be defined until the manager has
 created it.
-
-
-#### Database setup
-
-Before accessing the DB you must assign a "database engine" to the manager's
-`database` member.
-
-> Note: As of `0.6.2` you can also specify this as a dictionary to use multiple
-databases.
-
-```python
-import os
-import re
-from aiomysql.sa import create_engine
-from atomdb.sql import SQLModelManager
-
-DATABASE_URL = os.environ.get('MYSQL_URL')
-
-# Parse the DB url
-m = re.match(r'mysql://(.+):(.*)@(.+):(\d+)/(.+)', DATABASE_URL)
-user, pwd, host, port, db = m.groups()
-
-# Create the engine
-engine = await create_engine(
-    db=db, user=user, password=pwd, host=host, port=port)
-
-# Assign it to the manager
-mgr = SQLModelManager.instance()
-mgr.database = engine
-
-
-```
-
-This engine will then be used by the manager to execute queries.  You can
-retrieve the database engine from any Model by using `Model.objects.engine`.
-
-
-###### Multiple database
-
-If you need to use more than one database it looks like this.
-
-```python
-
-# Multiple databases
-mgr = SQLModelManager.instance()
-mgr.database = {
-    'default': await create_engine(**default_db_params),
-    'other': await create_engine(**other_db_params),
-}
-
-```
-
-To specify which database is used either using the `__database__` class field
-or specify it as the `db_name` on the model Meta.
-
-```python
-
-class ExternalData(SQLModel):
-
-    # ... fields
-    class Meta:
-        db_name = 'other'
-        db_table = 'external_data'
-
-
-```
-
 
 #### Django style queries
 
@@ -352,8 +335,11 @@ and ease of use.
 ### Connections and Transactions
 
 A connection can be retrieved using `Model.objects.connection()` and used
-like normal aiomysql / aiopg connection. A transaction is done in the same way
-as defined in the docs for those libraries eg.
+like normal async sqlalchemy connection. A transaction is done in the same way
+as defined in the docs for those libraries eg. 
+
+> Note: In 0.9.0+ The connection block will autocommit when exiting to retain compatibility with older versions.
+> Pass `autocommit=False` or set `SQLModelManager.DEFAULT_AUTOCOMMIT = False` to disable autocommit
 
 ```python
 
