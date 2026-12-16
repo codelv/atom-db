@@ -1,11 +1,9 @@
 """
-Copyright (c) 2018-2022, Jairus Martin.
+Copyright (c) 2018-2026, Jairus Martin.
 
 Distributed under the terms of the MIT License.
 
 The full license is in the file LICENSE.text, distributed with this software.
-
-Created on Jun 12, 2018
 """
 
 import weakref

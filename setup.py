@@ -1,16 +1,14 @@
 """
-Copyright (c) 2019-2021, Jairus Martin.
+Copyright (c) 2019-2026, Jairus Martin.
 
 Distributed under the terms of the MIT License.
 
 The full license is in the file LICENSE.text, distributed with this software.
-
-Created on Feb 21, 2019
-
-@author: jrm
 """
+
 import re
 from setuptools import Extension, setup, find_packages
+
 
 def find_version():
     with open("atomdb/__init__.py") as f:
@@ -19,6 +17,7 @@ def find_version():
             if m:
                 return m.group(1)
     raise Exception("Could not find version in atomdb/__init__.py")
+
 
 ext_module = Extension(
     "atomdb.ext",
@@ -40,11 +39,11 @@ setup(
     long_description_content_type="text/markdown",
     python_requires=">=3.12",
     install_requires=["atom>=0.7.0"],
-    optional_requires={
-        "sql": ["sqlalchemy[asyncio]>=2"], # sql support
+    extras_require={
+        "sql": ["sqlalchemy[asyncio]>=2"],  # sql support
         "nosql": ["motor"],  # nosql support
     },
     ext_modules=[ext_module],
     packages=find_packages(),
-    package_data={'atomdb': ["py.typed"]}
+    package_data={"atomdb": ["py.typed"]},
 )
