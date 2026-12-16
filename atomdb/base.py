@@ -140,7 +140,7 @@ def resolve_member_types(
 
     Raises
     ------
-    UnresolveableError
+    UnresolvableError
         If `resolve=False` and the member has a nested forwarded member this
         will raise an UnresolvableError with the unresolved member.
 
@@ -566,7 +566,10 @@ def generate_restorestate(cls: Type["Model"]) -> RestoreStateFn:
             # type from the state and restore it directly.
             # Note that this does not work for instances.
             if isinstance(m, Typed):
-                types = resolve_member_types(m, resolve=False)
+                try:
+                    types = resolve_member_types(m, resolve=False)
+                except UnresolvableError:
+                    types = None
                 if types and len(types) == 1 and issubclass(types[0], Model):
                     RelModel = types[0]
             if RelModel is not None:

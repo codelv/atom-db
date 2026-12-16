@@ -90,6 +90,8 @@ COLUMN_KWARGS = (
     "index",
     "info",
     "nullable",
+    "onupdate",
+    "oncreate",
     "primary_key",
     "server_default",
     "server_onupdate",
