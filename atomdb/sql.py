@@ -214,13 +214,11 @@ def create_related_list(relation: "Relation"):
             # in a loop because we fiddle with the __class__
             super(atomlist, self).sort(key=key, reverse=reverse)
 
-        async def load(self, inplace: bool = True) -> list:
-            """Returns a list of the related values."""
+        def filter(self, **kwargs) -> SQLQuerySet:
             owner = atomlist_owner(self)
             Model = cast(Type[SQLModel], type(owner))
-            ThroughModel = relation.through
             RelModel = relation.to
-            if ThroughModel is not None:
+            if ThroughModel := relation.through:
                 # A many to many relation case. For example:
                 #
                 #   class Pizza(SQLModel):
@@ -241,23 +239,9 @@ def create_related_list(relation: "Relation"):
                 #   ]
                 #
                 relation_backref = resolve_backref(RelModel, ThroughModel)
-                if relation_backref is None:
-                    raise UnresolvableError(
-                        f"relation between {RelModel} and through model {ThroughModel}"
-                        f": Tried {RelModel.__backrefs__}"
-                    )
                 owner_backref = resolve_backref(Model, ThroughModel)
-                if owner_backref is None:
-                    raise UnresolvableError(
-                        f"relation between {Model} and through model {ThroughModel}"
-                        f": Tried {Model.__backrefs__}"
-                    )
-                items = [
-                    getattr(row, relation_backref.name)
-                    for row in await ThroughModel.objects.select_related(
-                        relation_backref.name
-                    ).filter(**{owner_backref.name: owner})
-                ]
+                kw = {owner_backref.name: owner} | kwargs
+                return ThroughModel.objects.select_related(relation_backref.name).filter(**kw)
             else:
                 # A many to one relation case. For example:
                 #
@@ -272,12 +256,17 @@ def create_related_list(relation: "Relation"):
                 # So inlining it will be the same as the following:
                 #   comments = await Comments.objects.filter(page=page)
                 owner_backref = resolve_backref(Model, RelModel)
-                if owner_backref is None:
-                    raise UnresolvableError(
-                        f"relation between {Model} and {RelModel}"
-                        f": Tried {Model.__backrefs__}"
-                    )
-                items = await RelModel.objects.filter(**{owner_backref.name: owner})
+                kw = {owner_backref.name: owner} | kwargs
+                return RelModel.objects.filter(**kw)
+
+        async def load(self, inplace: bool = True, **kwargs) -> list:
+            """Returns a list of the related values."""
+            if ThroughModel := relation.through:
+                relation_backref = resolve_backref(relation.to, ThroughModel)
+                get = getattr(ThroughModel, relation_backref.name).do_getattr
+                items = [get(obj) for obj in await self.filter(**kwargs)]
+            else:
+                items = await self.filter(**kwargs)
 
             if inplace:
                 for item in items:
@@ -285,16 +274,15 @@ def create_related_list(relation: "Relation"):
                         self.append(item)
             return items
 
-        async def save(self, connection=None):
+        async def save(self, connection: Optional[AsyncConnection]=None):
             """Save the current list as the complete set of related items. This
             should only be used for small sets of items.
             """
             owner = atomlist_owner(self)
             current = set(self)
             saved = set(await self.load(inplace=False))
-            ThroughModel = relation.through
             RelModel = relation.to
-            if ThroughModel is not None:
+            if ThroughModel := relation.through:
                 Model = cast(Type[SQLModel], type(owner))
                 owner_backref = resolve_backref(Model, ThroughModel)
                 relation_backref = resolve_backref(RelModel, ThroughModel)
@@ -343,20 +331,12 @@ class Relation(List):
         self._through = through
         self._cls = create_related_list(self)
         self.tag(store=False)
-        # self.set_post_getattr_mode(
-        #     api.PostGetAttr.MemberMethod_ObjectValue, "post_getattr"
-        # )
 
     def __get__(self, obj, objtype=None):
         """Rewrite the class to RelatedList which adds context dependent load and save methods to the list"""
         value = super().__get__(obj)
         value.__class__ = self._cls
         return value
-
-    # def post_getattr(self, obj: Model, value: list[Model]):
-    #     """Rewrite the class to RelatedList which adds context dependent load and save methods to the list"""
-    #     value.__class__ = self._cls
-    #     return value
 
     def resolve(self) -> Type[Model]:
         return self.to
@@ -518,7 +498,7 @@ def resolve_backref(model: Type["SQLModel"], through: Type["SQLModel"]) -> Membe
     for other_model, referring_member in model.__backrefs__:
         if other_model is through:
             return referring_member
-    raise ValueError(f"No backref relation found between {model} and {through}")
+    raise UnresolvableError(f"No backref relation found between {model} and {through}")
 
 
 @functools.lru_cache(1024)
@@ -567,7 +547,7 @@ def resolve_relation(
                 name = meta.get("name", referring_member.name)
                 rel_col = RelModel.objects.table.c[name]
                 return (m, other_model, referring_member, rel_col)
-    raise ValueError("Invalid prefetch relation '%s' from %s" % (field, model))
+    raise UnresolvableError("Invalid prefetch relation '%s' from %s" % (field, model))
 
 
 def atom_member_to_sql_column(

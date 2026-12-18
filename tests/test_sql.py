@@ -50,6 +50,7 @@ from atomdb.sql import (  # noqa: E402
     Relation,
     SQLModel,
     SQLModelManager,
+    UnresolvableError
 )
 
 #: Raise errors in tests
@@ -889,7 +890,7 @@ async def test_query_select_related_filter(db):
 
 async def test_query_prefetch_related_invalid(db):
     await reset_tables(Email, Attachment)
-    with pytest.raises(ValueError):
+    with pytest.raises(UnresolvableError):
         await Email.objects.prefetch_related("comments").all()
 
 
