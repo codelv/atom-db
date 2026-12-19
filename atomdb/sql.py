@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
     AsyncSession,
+    create_async_engine,
 )
 from sqlalchemy.sql import schema
 from sqlalchemy.sql.elements import UnaryExpression
@@ -241,7 +242,9 @@ def create_related_list(relation: "Relation"):
                 relation_backref = resolve_backref(RelModel, ThroughModel)
                 owner_backref = resolve_backref(Model, ThroughModel)
                 kw = {owner_backref.name: owner} | kwargs
-                return ThroughModel.objects.select_related(relation_backref.name).filter(**kw)
+                return ThroughModel.objects.select_related(
+                    relation_backref.name
+                ).filter(**kw)
             else:
                 # A many to one relation case. For example:
                 #
@@ -274,7 +277,7 @@ def create_related_list(relation: "Relation"):
                         self.append(item)
             return items
 
-        async def save(self, connection: Optional[AsyncConnection]=None):
+        async def save(self, connection: Optional[AsyncConnection] = None):
             """Save the current list as the complete set of related items. This
             should only be used for small sets of items.
             """
@@ -886,6 +889,10 @@ class SQLModelManager(ModelManager):
                 table = self.create_table_and_restore_fn(cls)
             tables[cls] = table
         return tables
+
+    def create_engine(self, *args, **kwargs) -> AsyncEngine:
+        """Simply calls sqlalchemy.ext.asyncio.create_async_engine"""
+        return create_async_engine(*args, **kwargs)
 
     def create_table_and_restore_fn(self, cls: Type["SQLModel"]) -> sa.Table:
         """Generate the sqlalchemy table and optimized restore function.

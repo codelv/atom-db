@@ -40,18 +40,18 @@ IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 try:
     import sqlalchemy as sa
-    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from atomdb.sql import (  # noqa: E402
+        JSONModel,
+        RelatedInstance,
+        Relation,
+        SQLModel,
+        SQLModelManager,
+        UnresolvableError,
+    )
 except ImportError as e:
     pytest.skip(f"sqlalchemy async is not available {e}", allow_module_level=True)
 
-from atomdb.sql import (  # noqa: E402
-    JSONModel,
-    RelatedInstance,
-    Relation,
-    SQLModel,
-    SQLModelManager,
-    UnresolvableError
-)
 
 #: Raise errors in tests
 SQLModel.__on_error__ = "raise"
@@ -411,8 +411,8 @@ async def db():
     }
     if os.environ.get("ECHO", "").lower() == "true":
         params["echo"] = True
-    engine = create_async_engine(**params)
     mgr = SQLModelManager.instance()
+    engine = mgr.create_engine(**params)
     mgr.database = {"default": engine}
     try:
         # Reset the whole database
