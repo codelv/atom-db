@@ -1295,7 +1295,7 @@ class SQLQuerySet(Atom, Generic[T]):
 
     def query(self, query_type: str = "select", *columns, **kwargs):
         if kwargs:
-            return self.filter(**kwargs).query(query_type)
+            return self.filter(**kwargs).query(query_type, *columns)
         p = self.proxy
 
         if related_clauses := self.related_clauses:
