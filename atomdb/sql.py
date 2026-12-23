@@ -944,6 +944,12 @@ class SQLTableProxy(Atom, Generic[T]):
     #: Key used to pass the force restore option
     restore_kwarg = Str("force_restore")
 
+    #: Default queryset
+    queryset = ForwardTyped(lambda: SQLQuerySet)
+
+    def _default_queryset(self):
+        return SQLQuerySet(proxy=self)
+
     #: Reference to the sqlalchemy engine
     #: This is used to get a connection from the connection pool.
     @property
@@ -1166,9 +1172,8 @@ class SQLTableProxy(Atom, Generic[T]):
             return items
 
     def __getattr__(self, name: str):
-        """All other fields are delegated to the query set"""
-        qs: SQLQuerySet[T] = SQLQuerySet(proxy=self)
-        return getattr(qs, name)
+        """All other fields are delegated to the default query set"""
+        return getattr(self.queryset, name)
 
 
 @functools.lru_cache(1024)
