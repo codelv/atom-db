@@ -147,9 +147,12 @@ def resolve_member_types(
     """
     # TODO: This should really use the validate mode...
     if hasattr(member, "resolve"):
-        if not resolve:
+        if resolve:
+            types = member.resolve()  # type: ignore
+        elif not isinstance(member.validate_mode[-1], str):
+            types = member.validate_mode[-1]  # Already resolved
+        else:
             raise UnresolvableError(member)  # Do not resolve now
-        types = member.resolve()  # type: ignore
     elif isinstance(member, Coerced):
         types = member.validate_mode[-1][0]
     else:
@@ -177,6 +180,20 @@ def resolve_member_types(
     if isinstance(types, str):
         return None  # Custom validation method
     return (types,)
+
+
+def get_typed_model_subclass(m: Member, resolve: bool = False) -> Optional[Model]:
+    """ If the member is Typed or ForwardTyped to a Model subclass, return the subclass
+    otherwise return None.
+    """
+    if isinstance(m, Typed):
+        try:
+            types = resolve_member_types(m, resolve=resolve)
+        except UnresolvableError:
+            return None
+        if types and len(types) == 1 and issubclass(types[0], Model):
+            return types[0]
+    return None
 
 
 class UnresolvableError(Exception):
@@ -429,20 +446,22 @@ class ModelManager(Atom):
         raise NotImplementedError
 
     def __get__(self, obj: T, cls: Optional[Type[T]] = None):
-        """Handle objects from the class that oType[wns the manager. Subclasses
+        """Handle objects from the class that owns the manager. Subclasses
         should override this as needed.
 
         """
         raise NotImplementedError
 
 
-def generate_getstate(cls: Type["Model"]) -> GetStateFn:
+def generate_getstate(cls: Type["Model"], rename: bool = False) -> GetStateFn:
     """Generate an optimized __getstate__ function for the given model.
 
     Parameters
     ----------
     cls: Type[Model]
-        The clase to generate a getstate function for.
+        The class to generate a getstate function for.
+    rename: bool
+        Whether to apply renamed fields to the state keys.
 
     Returns
     -------
@@ -460,14 +479,22 @@ def generate_getstate(cls: Type["Model"]) -> GetStateFn:
     members = cls.members()
     namespace = {
         "default_flatten": default_flatten,
+        "renamed_fields": cls.__renamed_fields__,
     }
+    pk_field: Optional[str] = None
+
     for f in cls.__fields__:
         # Since f is potentially an untrusted input, make sure it is a valid
         # python identifier to prevent unintended code being generated.
         if not f.isidentifier():
             raise ValueError(f"Field '{f}' cannot be used for code generation")
+        if f in cls.__excluded_fields__:
+            continue
         m = members[f]
         meta = m.metadata or {}
+        if meta.get("primary_key"):
+            pk_field = f
+            continue  # Handled later
         flatten = meta.get("flatten", default_flatten)
         if flatten is default_flatten:
             if is_primitive_member(m):
@@ -477,14 +504,39 @@ def generate_getstate(cls: Type["Model"]) -> GetStateFn:
         else:
             namespace[f"flatten_{f}"] = flatten
             expr = f"flatten_{f}(self.{f}, scope)"
-        template.append(f'    "{f}": {expr},')
 
-    template.append('    "__model__": self.__model__,')
-    template.append('    "__ref__": id(self),')
+        # Replace any renamed fields
+        if rename and (alt_name := cls.__renamed_fields__.get(f)):
+            if alt_name.isidentifier():
+                # The new name can be safely inlined
+                template.append(f'    "{alt_name}": {expr},')
+            else:
+                # Otherwise it requires a separate lookup
+                template.append(f'    renamed_fields["{f}"]: {expr},')
+        else:
+            template.append(f'    "{f}": {expr},')
+
+    # SQLModel or subclasses may not need these so omit them
+    if "__model__" not in cls.__excluded_fields__:
+        template.append('    "__model__": self.__model__,')
+    if "__ref__" not in cls.__excluded_fields__:
+        template.append('    "__ref__": id(self),')
+
     template.append("}")
-    if "_id" in members:
-        template.append("if self._id:")
-        template.append('    state["_id"] = self._id')
+
+    # Special case for primary key which should be omitted if None
+    if pk_field is not None:
+        f = pk_field
+        assert f.isidentifier()  # Checked earlier
+        template.append("if pk := self._id:")
+        if rename and (alt_name := cls.__renamed_fields__.get(f)):
+            if alt_name.isidentifier():
+                template.append(f'    state["{alt_name}"] = pk')
+            else:
+                template.append(f'    state[renamed_fields["{f}"]] = pk')
+        else:
+            template.append(f'    state["{f}"] = pk')
+
     template.append("return state")
     source = "\n    ".join(template)
     return generate_function(source, namespace, "__getstate__")
@@ -561,18 +613,11 @@ def generate_restorestate(cls: Type["Model"]) -> RestoreStateFn:
 
         # Determine the expresion to unflatten the value
         if unflatten is default_unflatten:
-            RelModel = None
+
             # If the member is typed we can shortcut looking up the __model__
             # type from the state and restore it directly.
             # Note that this does not work for instances.
-            if isinstance(m, Typed):
-                try:
-                    types = resolve_member_types(m, resolve=False)
-                except UnresolvableError:
-                    types = None
-                if types and len(types) == 1 and issubclass(types[0], Model):
-                    RelModel = types[0]
-            if RelModel is not None:
+            if RelModel := get_typed_model_subclass(m, resolve=False):
                 namespace[f"rel_model_{f}"] = RelModel
                 expr = (
                     f"await rel_model_{f}.restore(v) if (v := state['{f}']) else None"
@@ -662,6 +707,14 @@ class ModelMeta(AtomMeta):
                 name for name, m in cls.members().items() if is_db_field(m)
             ]
 
+        # By default no fields are renamed
+        if "__excluded_fields__" not in dct:
+            cls.__excluded_fields__ = set()
+
+        # By default no fields are renamed
+        if "__renamed_fields__" not in dct:
+            cls.__renamed_fields__ = {}
+
         # Model name used so the serializer knows what class to recreate
         # when restoring
         if "__model__" not in dct:
@@ -694,6 +747,14 @@ class Model(Atom, metaclass=ModelMeta):
 
     #: List of database field member names
     __fields__: ClassVar[list[str]]
+
+    #: Set of fields to exclude from the generated getstate
+    __excluded_fields__: ClassVar[set[str]]
+
+    #: Map of fields which have should be given a different name in the generated
+    #: state and may have a different name in the restored state.
+    #: Mapping is class name -> member attr.
+    __renamed_fields__: ClassVar[dict[str, str]]
 
     #: Table name used when saving into the database
     __model__: ClassVar[str]

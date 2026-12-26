@@ -64,6 +64,7 @@ from sqlalchemy.sql.operators import asc_op, desc_op
 from sqlalchemy.sql.type_api import TypeEngine
 
 from .base import (
+    GetStateFn,
     JSONModel,
     Model,
     ModelManager,
@@ -76,6 +77,7 @@ from .base import (
     UnresolvableError,
     find_subclasses,
     generate_function,
+    generate_getstate,
     is_db_field,
     is_primitive_member,
     resolve_member_types,
@@ -903,6 +905,9 @@ class SQLModelManager(ModelManager):
         assert cls.__table__ is None
         assert self.metadata is not None
         table = cls.__table__ = create_table(cls, self.metadata)
+        # At this point all forwarded members should be resolved and this
+        # should be fully optimized
+        cls.__generated_dbstate__ = generate_getstate(cls, rename=True)
         cls.__generated_restorestate__ = generate_sql_restorestate(cls)
         return table
 
@@ -2191,19 +2196,16 @@ class SQLModel(Model, metaclass=SQLMeta):
     #: Models which link back to this
     __backrefs__: ClassVar[set[tuple[Type[Model], Member]]]
 
-    #: List of fields which have been tagged with a different column name
-    #: Mapping is class attr -> database column name.
-    __renamed_fields__: ClassVar[dict[str, str]]
-
-    #: Set of fields to exclude from the database
-    __excluded_fields__: ClassVar[set[str]]
-
     #: Reference to the sqlalchemy table backing this model
     __table__: ClassVar[Optional[sa.Table]]
 
     #: Database name. If the `database` field of the manager is a dict
     #: This field will be used to determine which engine to use.
     __database__: ClassVar[str] = "default"
+
+    #: Optimized function for getting the state to save in the database
+    #: This differs from the getstate in that it applies any field renames.
+    __generated_dbstate__: ClassVar[GetStateFn]
 
     #: Use SQL serializer
     serializer = SQLModelSerializer.instance()
@@ -2335,21 +2337,7 @@ class SQLModel(Model, metaclass=SQLMeta):
 
     def __prepare_state_for_db__(self):
         """Get the state that should be saved into the database"""
-        state = self.__getstate__()
-
-        # Remove any fields are in the state but should not go into the db
-        for f in self.__excluded_fields__:
-            state.pop(f, None)
-
-        # Replace any renamed fields
-        for py_name, db_name in self.__renamed_fields__.items():
-            state[db_name] = state.pop(py_name)
-
-        if not self._id:
-            # Postgres errors if using None for the pk
-            state.pop(self.__pk__, None)
-
-        return state
+        return self.__generated_dbstate__()
 
     async def save(
         self: T,
