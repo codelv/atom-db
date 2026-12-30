@@ -3,6 +3,7 @@
 - **breaking** Update to use sqlalchemy 2
 - SQLModelManager database must be a sqlalchemy's AsyncEngine
 - Any calls that used execute, fetchall, fetchone, etc now return sqlalchemy equivalents.
+- Added django like `Q` class to do or queries
 
 # 0.8.5
 

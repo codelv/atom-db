@@ -46,10 +46,12 @@ from atom.api import (
     Member,
     Set,
     Str,
+    Tuple,
     Typed,
     Validate,
     Value,
 )
+from sqlalchemy import and_, not_, or_
 from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -182,6 +184,23 @@ log = logging.getLogger("atomdb.sql")
 QueryType = Union[str, Executable]
 T = TypeVar("T", bound="SQLModel")
 
+
+class Q(Atom):
+    """A Query dict that supports the pipe | operator to perform an OR query."""
+
+    clauses = Tuple(dict)
+
+    def __init__(self, **kwargs):
+        if not kwargs:
+            raise ValueError("At least one Query is required")
+        super().__init__(clauses=(kwargs,))
+
+    def __or__(self, other):
+        if not isinstance(other, Q):
+            raise TypeError("Q can only be joined with another Q")
+        copy = Q.__new__(Q)
+        copy.clauses = self.clauses + other.clauses
+        return copy
 
 def find_sql_models() -> Iterator[Type["SQLModel"]]:
     """Finds all non-abstract imported SQLModels by looking up subclasses
@@ -630,6 +649,71 @@ def atom_member_to_sql_column(
         f"with .tag(column=<sqlalchemy column>)"
     )
 
+@functools.lru_cache(1024)
+def resolve_column_operator(
+    model: type["SQLModel"], query: str
+) -> tuple[ColumnOperators, set[str]]:
+    """Create a where clause from a django-style parameter.
+    This will modify the list of related clauses if a join occurs.
+    Parameters
+    ----------
+    model: type[SQLModel]
+        The model class
+    query: str
+        The filter key, eg name__startswith
+    Returns
+    -------
+    result: tuple[ColumnOperators, set[str]]
+        The column operator and the set of related clauses needed
+    """
+    field, *maybe_op = query.rsplit("__", 1)
+    if maybe_op and maybe_op[0] in QUERY_OPS:
+        op = maybe_op[0]
+        query = field
+    else:
+        op = "eq"
+    col, new_clauses = resolve_member_column(model, query)
+    return getattr(col, QUERY_OPS[op]), new_clauses
+
+
+def build_filter(
+    model: type["SQLModel"], query: dict[str, Any], related_clauses: set[str]
+):
+    """Create a where clause from a django-style parameter.
+        This will modify the list of related clauses if a join occurs.
+
+    Parameters
+    ----------
+    k: str
+        The filter key, eg name__startswith
+    v: object
+        The value
+    related_clauses: set[str]
+        Set of related clauses needed
+
+    Returns
+    -------
+    clause: sqlalchemy.sq.expression
+        The filter clause
+
+    """
+    if not query:
+        raise ValueError("Query cannot be empty")
+    scope: ScopeType = {}
+    clauses = []
+    for k, v in query.items():
+        op, new_clauses = resolve_column_operator(model, k)
+        related_clauses.update(new_clauses)
+        # Support lookups by model
+        if isinstance(v, Model):
+            v = v.serializer.flatten_object(v, scope)
+        elif isinstance(v, enum.Enum):
+            v = v.value
+        elif isinstance(v, (list, tuple, set)):
+            # Flatten lists when using in or notin ops
+            v = model.serializer.flatten(v, scope)
+        clauses.append(op(v))
+    return and_(*clauses)
 
 def create_table_column(model: Type["SQLModel"], member: Member) -> Optional[sa.Column]:
     """Converts an Atom member into a sqlalchemy data type.
@@ -1491,47 +1575,6 @@ class SQLQuerySet(Atom, Generic[T]):
             groupby_clauses=groupby_clauses, related_clauses=related_clauses
         )
 
-    def where_clause(self, k: str, v: Any, related_clauses: set[str]):
-        """Create a where clause from a django-style parameter.
-        This will modify the list of related clauses if a join occurs.
-
-        Parameters
-        ----------
-        k: str
-            The filter key, eg name__startswith
-        v: object
-            The value
-        related_clauses: set[str]
-            Set of related clauses needed
-
-        Returns
-        -------
-        clause: sqlalchemy.sq.expression
-            The filter clause
-
-        """
-        model = self.proxy.model
-        op = "eq"
-        if "__" in k:
-            field, maybe_op = k.rsplit("__", 1)
-            if maybe_op in QUERY_OPS:
-                op = maybe_op
-                k = field
-
-        col, new_clauses = resolve_member_column(model, k)
-        related_clauses.update(new_clauses)
-
-        # Support lookups by model
-        if isinstance(v, Model):
-            v = v.serializer.flatten_object(v, scope={})
-        elif isinstance(v, enum.Enum):
-            v = v.value
-        elif op in ("in", "notin"):
-            # Flatten lists when using in or notin ops
-            v = model.serializer.flatten(v, scope={})
-
-        return getattr(col, QUERY_OPS[op])(v)
-
     def filter(self, *args, **kwargs: dict[str, Any]) -> "SQLQuerySet[T]":
         """Filter the query by the given parameters. This accepts sqlalchemy
         filters by arguments and django-style parameters as kwargs.
@@ -1550,34 +1593,30 @@ class SQLQuerySet(Atom, Generic[T]):
 
         """
         p = self.proxy
-        filter_clauses = self.filter_clauses[:]
-        related_clauses = self.related_clauses.copy()
-
-        connection_kwarg = p.connection_kwarg
-        restore_kwarg = p.restore_kwarg
+        copy = self.clone()
+        filter_clauses = copy.filter_clauses
+        related_clauses = copy.related_clauses
 
         # Build filter
         for arg in args:
-            if isinstance(arg, dict):
-                or_clause = sa.or_(
-                    *[self.where_clause(k, v, related_clauses) for k, v in arg.items()]
+            if isinstance(arg, Q):
+                filter_clauses.append(
+                    or_(
+                        *(
+                            build_filter(p.model, query, related_clauses)
+                            for query in arg.clauses
+                        )
+                    )
                 )
-                filter_clauses.append(or_clause)
             else:
                 filter_clauses.append(arg)
 
-        # Build the filter operations
-        for k, v in kwargs.items():
-            if k == connection_kwarg or k == restore_kwarg:
-                continue
-            filter_clauses.append(self.where_clause(k, v, related_clauses))
-
-        return self.clone(
-            connection=kwargs.get(connection_kwarg, self.connection),
-            force_restore=kwargs.get(restore_kwarg, self.force_restore),
-            filter_clauses=filter_clauses,
-            related_clauses=related_clauses,
-        )
+        if kwargs:
+            copy.connection = kwargs.pop(p.connection_kwarg, copy.connection)
+            copy.force_restore = kwargs.pop(p.restore_kwarg, copy.force_restore) is True
+            if kwargs:
+                filter_clauses.append(build_filter(p.model, kwargs, related_clauses))
+        return copy
 
     def exclude(self, *args, **kwargs: dict[str, Any]) -> "SQLQuerySet[T]":
         """Exclude results matching the given parameters by wrapping each
@@ -1598,35 +1637,30 @@ class SQLQuerySet(Atom, Generic[T]):
 
         """
         p = self.proxy
-        filter_clauses = self.filter_clauses[:]
-        related_clauses = self.related_clauses.copy()
-
-        connection_kwarg = p.connection_kwarg
-        restore_kwarg = p.restore_kwarg
+        copy = self.clone()
+        filter_clauses = copy.filter_clauses
+        related_clauses = copy.related_clauses
 
         # Build filter
         for arg in args:
-            if isinstance(arg, dict):
-                or_clause = sa.or_(
-                    *[self.where_clause(k, v, related_clauses) for k, v in arg.items()]
+            if isinstance(arg, Q):
+                clause = or_(
+                    *(
+                        build_filter(p.model, query, related_clauses)
+                        for query in arg.clauses
+                    )
                 )
-                filter_clauses.append(sa.not_(or_clause))
             else:
-                filter_clauses.append(sa.not_(arg))
-
-        # Build the filter operations
-        for k, v in kwargs.items():
-            if k == connection_kwarg or k == restore_kwarg:
-                continue
-            clause = self.where_clause(k, v, related_clauses)
-            filter_clauses.append(sa.not_(clause))
-
-        return self.clone(
-            connection=kwargs.get(connection_kwarg, self.connection),
-            force_restore=kwargs.get(restore_kwarg, self.force_restore),
-            filter_clauses=filter_clauses,
-            related_clauses=related_clauses,
-        )
+                clause = arg
+            filter_clauses.append(not_(clause))
+        if kwargs:
+            copy.connection = kwargs.pop(p.connection_kwarg, copy.connection)
+            copy.force_restore = kwargs.pop(p.restore_kwarg, copy.force_restore) is True
+            if kwargs:
+                filter_clauses.append(
+                    not_(build_filter(p.model, kwargs, related_clauses))
+                )
+        return copy
 
     def __getitem__(self, key: Union[int, slice]) -> "SQLQuerySet[T]":
         if isinstance(key, slice):

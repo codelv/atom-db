@@ -47,7 +47,9 @@ GetStateFn = Callable[[M, Optional[ScopeType]], StateType]
 RestoreStateFn = Callable[[M, StateType, Optional[ScopeType]], None]
 log = logging.getLogger("atomdb")
 
+
 PRIMITIVE_TYPES = (int, float, bool, str)
+PRIMITIVE_MEMBERS = (Bool, Str, Int, Float, FloatRange, Range)
 
 
 def find_subclasses(cls: Type[T]) -> list[Type[T]]:
@@ -84,6 +86,11 @@ def is_db_field(m: Member) -> bool:
     return default
 
 
+def is_primitive_type_or_member(v: Any) -> bool:
+    """Check if v is a primitive type or a member which validates primitive types"""
+    return v in PRIMITIVE_TYPES or isinstance(v, PRIMITIVE_MEMBERS)
+
+
 def is_primitive_member(m: Member) -> Optional[bool]:
     """Check if the member can be serialized without calling flatten. If the
     member references a field that is not yet resolved it returns None
@@ -101,11 +108,8 @@ def is_primitive_member(m: Member) -> Optional[bool]:
         converted.
 
     """
-    if isinstance(m, (Bool, Str, Int, Float, FloatRange, Range)):
+    if isinstance(m, PRIMITIVE_MEMBERS):
         return True
-    if hasattr(m, "resolve"):
-        # These cannot be resolved until their dependencies are available
-        return None
     if isinstance(m, (List, Typed, Instance, Dict, Coerced)):
         try:
             types = resolve_member_types(m, resolve=False)
@@ -113,7 +117,7 @@ def is_primitive_member(m: Member) -> Optional[bool]:
             return None
         if types is None:
             return False  # Value can be any type
-        if types and all(t in PRIMITIVE_TYPES for t in types):
+        if types and all(is_primitive_type_or_member(t) for t in types):
             return True
     if isinstance(m, Enum):
         if all(item is None or isinstance(item, PRIMITIVE_TYPES) for item in m.items):

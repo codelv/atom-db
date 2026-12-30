@@ -43,6 +43,7 @@ try:
 
     from atomdb.sql import (  # noqa: E402
         JSONModel,
+        Q,
         RelatedInstance,
         Relation,
         SQLModel,
@@ -1285,11 +1286,11 @@ async def test_filters(db):
     assert len(users) == 1 and users[0].age == 48
 
     # Or query
-    users = await User.objects.filter(dict(age__lt=18, age__gt=40))
+    users = await User.objects.filter(Q(age__lt=18) | Q(age__gt=40))
     assert len(users) == 1 and users[0].age == 48
 
     # Exclude or
-    users = await User.objects.exclude(dict(age__lt=18, age__gt=40))
+    users = await User.objects.exclude(Q(age__lt=18) | Q(age__gt=40))
     assert len(users) == 1 and users[0].age == 21
 
     # Not supported
@@ -1319,7 +1320,7 @@ async def test_filter_exclude(db):
     )
     assert len(users) == 1 and users[0].email == "bob@company.com"
 
-    users = await User.objects.exclude(active=True, age__lt=25)
+    users = await User.objects.exclude(Q(active=True) | Q(age__lt=25))
     assert len(users) == 1 and users[0].name == "Jack"
 
     users = await User.objects.exclude(name="Bob")
