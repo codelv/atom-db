@@ -170,7 +170,7 @@ async def test_nested_save_restore(db):
         state = await Page.objects.find_one(
             {"author._id": p.author._id, "title": p.title}
         )
-        assert state, f"Couldnt find page by {p.title} by {p.author.name}"
+        assert state, f"Couldnt find page by {p.title} by {p.author._id}"
         r = await Page.restore(state)
         assert p._id == r._id
         assert p.author._id == r.author._id

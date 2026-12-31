@@ -62,9 +62,9 @@ def find_subclasses(cls: Type[T]) -> list[Type[T]]:
 
 
 def is_db_field(m: Member) -> bool:
-    """Check if the member should be saved into the database.  Any member that
-    does not start with an underscore, is not a Property, and is not tagged
-    with `store=False` is considered to be field to save into the database.
+    """Check if the member should be saved into the database. All members are considered
+    db fields unless they start with an underscore, are a Property, or are tagged with
+    `store=False`. A member tagged with `primary_key=True` will always be a db field.
 
     Parameters
     ----------
@@ -80,7 +80,7 @@ def is_db_field(m: Member) -> bool:
     metadata = m.metadata
     default = not m.name.startswith("_")
     if metadata is not None:
-        return metadata.get("store", default)
+        return metadata.get("primary_key") or metadata.get("store", default)
     if isinstance(m, Property):
         return False  # Users can override this by tagging it with store=True
     return default

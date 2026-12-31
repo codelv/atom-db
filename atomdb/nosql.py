@@ -9,7 +9,7 @@ The full license is in the file LICENSE.text, distributed with this software.
 import weakref
 
 import bson
-from atom.api import Atom, Dict, Instance, Typed, Value
+from atom.api import Atom, Dict, Typed, Value
 
 from .base import Model, ModelManager, ModelSerializer
 
@@ -109,7 +109,7 @@ class NoSQLModel(Model):
     """
 
     #: ID of this object in the database
-    _id = Instance(bson.ObjectId)  # type: ignore
+    _id = Typed(bson.ObjectId).tag(primary_key=True)  # type: ignore
 
     #: Handles encoding and decoding
     serializer = NoSQLModelSerializer.instance()

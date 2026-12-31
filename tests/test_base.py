@@ -41,7 +41,7 @@ class AbstractModel(Model):
 class Dummy(Model):
     _private = Int()
     computed = Int().tag(store=False)
-    id = Int()
+    _id = Int().tag(primary_key=True)
     score = Float()
     enabled = Bool()
     string = Bool()
@@ -124,7 +124,7 @@ async def test_model():
 @pytest.mark.parametrize(
     "attr, expected",
     (
-        ("id", True),
+        ("_id", True),  # Tagged with primary_key
         ("_private", False),
         ("computed", False),
         ("prop", False),
@@ -139,7 +139,7 @@ def test_is_db_field(attr, expected):
 @pytest.mark.parametrize(
     "attr, expected",
     (
-        ("id", True),
+        ("_id", True),
         ("enabled", True),
         ("string", True),
         ("score", True),
