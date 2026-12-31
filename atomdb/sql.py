@@ -46,11 +46,9 @@ from atom.api import (
     List,
     Member,
     Set,
-    Str,
     Tuple,
     Typed,
     Validate,
-    Value,
 )
 from sqlalchemy import and_, not_, or_
 from sqlalchemy.engine import CursorResult, Row
@@ -1063,12 +1061,6 @@ class SQLTableProxy(Atom, Generic[T]):
     #: Cache of pk: obj using weakrefs
     cache = Typed(weakref.WeakValueDictionary, ())
 
-    #: Key used to pull the connection out of filter kwargs
-    connection_kwarg = Str("connection")
-
-    #: Key used to pass the force restore option
-    restore_kwarg = Str("force_restore")
-
     #: Default queryset
     queryset = ForwardTyped(lambda: SQLQuerySet)
 
@@ -1162,9 +1154,16 @@ class SQLTableProxy(Atom, Generic[T]):
         async with self.engine.begin() as conn:
             return await conn.run_sync(self.table.drop, **kwargs)
 
-    async def execute(self, query: QueryType, *args, **kwargs) -> CursorResult:
-        connection: Optional[AsyncConnection] = kwargs.pop(self.connection_kwarg, None)
-        async with self.connection(connection) as conn:
+    async def execute(
+        self,
+        query: QueryType,
+        *args,
+        connection: Optional[AsyncConnection] = None,
+        isolation_level: Optional[str] = None,
+        autocommit: Optional[bool] = None,
+        **kwargs,
+    ) -> CursorResult:
+        async with self.connection(connection, isolation_level, autocommit) as conn:
             if isinstance(query, str):
                 query = sa.text(query)
             return await conn.execute(query, *args, **kwargs)
@@ -1233,11 +1232,15 @@ class SQLTableProxy(Atom, Generic[T]):
         """
         return (await self.execute(query, **kwargs)).scalar()
 
-    async def get_or_create(self, **filters) -> tuple[T, bool]:
+    async def get_or_create(
+        self, connection: Optional[AsyncConnection] = None, **filters
+    ) -> tuple[T, bool]:
         """Get or create a model matching the given criteria
 
         Parameters
         ----------
+        connection: Optional[AsyncConnection]
+            The db connection to use
         filters: Dict
             The filters to use to retrieve the object
 
@@ -1250,22 +1253,20 @@ class SQLTableProxy(Atom, Generic[T]):
         obj = await self.get(**filters)
         if obj is not None:
             return (obj, False)
-        connection_kwarg = self.connection_kwarg
-        connection: Optional[AsyncConnection] = filters.get(connection_kwarg)
-        state = {
-            k: v for k, v in filters.items() if "__" not in k and k != connection_kwarg
-        }
+        state = {k: v for k, v in filters.items() if "__" not in k}
         obj = self.model(**state)
         await obj.save(force_insert=True, connection=connection)
         return (cast(T, obj), True)
 
-    async def create(self, **state) -> T:
+    async def create(self, connection: Optional[AsyncConnection] = None, **state) -> T:
         """Create a and save model with the given state.
 
         The connection parameter is popped from this state.
 
         Parameters
         ----------
+        connection: Optional[AsyncConnection]
+            The db connection to use
         state: Dict
             The state to use to initialize the object.
 
@@ -1275,14 +1276,11 @@ class SQLTableProxy(Atom, Generic[T]):
             A tuple of the object and a bool indicating if it was just created
 
         """
-        connection: Optional[AsyncConnection] = state.pop(self.connection_kwarg, None)
         obj = cast(T, self.model(**state))
         await obj.save(force_insert=True, connection=connection)
         return obj
 
-    async def bulk_create(
-        self, items: Sequence[T], **kwargs
-    ) -> Sequence[T]:
+    async def bulk_create(self, items: Sequence[T], **kwargs) -> Sequence[T]:
         """Perform a bulk create from a sequence of models. This will
         populate the primary key of the items as needed but will not pull
         any fields that have not been defined. The restored flag will still
@@ -1301,13 +1299,11 @@ class SQLTableProxy(Atom, Generic[T]):
             The items passed in. Only postgres will populate the primary keys.
 
         """
-        table = self.table
-        if not items:
-            return items
         async with self.connection(**kwargs) as conn:
-            result = await conn.execute(self.__bulk_insert_stmt__, [
-                item.__prepare_state_for_db__() for item in items
-            ])
+            result = await conn.execute(
+                self.__bulk_insert_stmt__,
+                [item.__prepare_state_for_db__() for item in items],
+            )
             cache = self.cache
             for r, item in zip(result.fetchall(), items):
                 # Don't overwrite if force inserting
@@ -1420,7 +1416,7 @@ def resolve_from_clause(
 class SQLQuerySet(Atom, Generic[T]):
     #: Proxy
     proxy = Instance(SQLTableProxy, optional=False)
-    connection = Value()
+    connection = Instance(AsyncConnection)
 
     filter_clauses = List()
     related_clauses = Set(str)
@@ -1631,7 +1627,13 @@ class SQLQuerySet(Atom, Generic[T]):
             groupby_clauses=groupby_clauses, related_clauses=related_clauses
         )
 
-    def filter(self, *args, **kwargs: dict[str, Any]) -> "SQLQuerySet[T]":
+    def filter(
+        self,
+        *args,
+        connection: Optional[AsyncConnection] = None,
+        force_restore: Optional[bool] = None,
+        **kwargs: dict[str, Any],
+    ) -> "SQLQuerySet[T]":
         """Filter the query by the given parameters. This accepts sqlalchemy
         filters by arguments and django-style parameters as kwargs.
 
@@ -1650,6 +1652,10 @@ class SQLQuerySet(Atom, Generic[T]):
         """
         p = self.proxy
         copy = self.clone()
+        if connection is not None:
+            copy.connection = connection
+        if force_restore is not None:
+            copy.force_restore = force_restore
         filter_clauses = copy.filter_clauses
         related_clauses = copy.related_clauses
 
@@ -1668,13 +1674,16 @@ class SQLQuerySet(Atom, Generic[T]):
                 filter_clauses.append(arg)
 
         if kwargs:
-            copy.connection = kwargs.pop(p.connection_kwarg, copy.connection)
-            copy.force_restore = kwargs.pop(p.restore_kwarg, copy.force_restore) is True
-            if kwargs:
-                filter_clauses.append(build_filter(p.model, kwargs, related_clauses))
+            filter_clauses.append(build_filter(p.model, kwargs, related_clauses))
         return copy
 
-    def exclude(self, *args, **kwargs: dict[str, Any]) -> "SQLQuerySet[T]":
+    def exclude(
+        self,
+        *args,
+        connection: Optional[AsyncConnection] = None,
+        force_restore: Optional[bool] = None,
+        **kwargs: dict[str, Any],
+    ) -> "SQLQuerySet[T]":
         """Exclude results matching the given parameters by wrapping each
         clause in a NOT expression. This accepts sqlalchemy filters by
         arguments and django-style parameters as kwargs.
@@ -1694,6 +1703,10 @@ class SQLQuerySet(Atom, Generic[T]):
         """
         p = self.proxy
         copy = self.clone()
+        if connection is not None:
+            copy.connection = connection
+        if force_restore is not None:
+            copy.force_restore = force_restore
         filter_clauses = copy.filter_clauses
         related_clauses = copy.related_clauses
 
@@ -1709,13 +1722,9 @@ class SQLQuerySet(Atom, Generic[T]):
             else:
                 clause = arg
             filter_clauses.append(not_(clause))
+
         if kwargs:
-            copy.connection = kwargs.pop(p.connection_kwarg, copy.connection)
-            copy.force_restore = kwargs.pop(p.restore_kwarg, copy.force_restore) is True
-            if kwargs:
-                filter_clauses.append(
-                    not_(build_filter(p.model, kwargs, related_clauses))
-                )
+            filter_clauses.append(not_(build_filter(p.model, kwargs, related_clauses)))
         return copy
 
     def __getitem__(self, key: Union[int, slice]) -> "SQLQuerySet[T]":
@@ -1791,7 +1800,9 @@ class SQLQuerySet(Atom, Generic[T]):
             q = q.group_by(group_by)
         if distinct:
             q = q.distinct()
-        cursor = await self.proxy.fetchall(q, connection=self.connection)
+        cursor = await self.proxy.fetchall(
+            q, connection=self.connection, autocommit=False
+        )
         if flat:
             return [row[0] for row in cursor]
         if args:
@@ -1812,7 +1823,7 @@ class SQLQuerySet(Atom, Generic[T]):
         else:
             subq = self.query("select")
         q = sa.func.count().select().select_from(subq.alias("subq"))
-        return await self.proxy.scalar(q, connection=self.connection)
+        return await self.proxy.scalar(q, connection=self.connection, autocommit=False)
 
     def max(self, *columns):
         return self.aggregate(*columns, func=sa.func.max)
@@ -1835,13 +1846,13 @@ class SQLQuerySet(Atom, Generic[T]):
             columns.append(func(col) if func is not None else col)
         subq = self.query("select").alias("subquery")
         q = sa.select(columns).select_from(subq)
-        return self.proxy.fetchone(q, connection=self.connection)
+        return self.proxy.fetchone(q, connection=self.connection, autocommit=False)
 
     async def exists(self, *args, **kwargs) -> bool:
         if args or kwargs:
             return await self.filter(*args, **kwargs).exists()
         q = sa.exists(self.query("select")).select()
-        return await self.proxy.scalar(q, connection=self.connection)
+        return await self.proxy.scalar(q, connection=self.connection, autocommit=False)
 
     async def delete(self, *args, **kwargs):
         if args or kwargs:
@@ -1879,7 +1890,9 @@ class SQLQuerySet(Atom, Generic[T]):
         cache = await self.prefetch()
         q = self.query("select")
         restore = self.proxy.model.restore
-        cursor = await self.proxy.fetchall(q, connection=self.connection)
+        cursor = await self.proxy.fetchall(
+            q, connection=self.connection, autocommit=False
+        )
         force = self.force_restore
         return [
             cast(T, await restore(row, force=force, prefetched=cache)) for row in cursor
@@ -1900,7 +1913,7 @@ class SQLQuerySet(Atom, Generic[T]):
         if args or kwargs:
             return await self.filter(*args, **kwargs).get()
         q = self.query("select")
-        row = await self.proxy.fetchone(q, connection=self.connection)
+        row = await self.proxy.fetchone(q, connection=self.connection, autocommit=False)
         if row is None:
             return None
         cache = await self.prefetch()
@@ -2336,22 +2349,32 @@ class SQLModel(Model, metaclass=SQLMeta):
             The restored or cached model.
 
         """
-        if isinstance(state, Row):
-            state = state._asdict()
-        if cls.__joined_pk__ in state:
-            # When sqlalchemy does a join the key will have a prefix
-            # of the database name
-            pk = state[cls.__joined_pk__]
-        else:
-            pk = state[cls.__pk__]
-
         # Note make sure this always occurs to force table creation
         cache = cls.objects.cache
-        if pk is not None:
-            # Check if this is in the cache
-            obj = cache.get(pk)
-        else:
-            obj = None
+        pk: Any = None
+        obj: Optional[T] = None
+
+        if isinstance(state, Row):
+            # Extract the pk directly from the row without building a full dict.
+            # This allows cached, already restored objects to be returned without
+            # the per-row Row -> dict conversion cost. When the object is not in
+            # the cache the pk is reused below so no work is duplicated.
+            mapping = state._mapping
+            pk_key = cls.__joined_pk__ if cls.__joined_pk__ in mapping else cls.__pk__
+            pk = mapping[pk_key]
+            if pk is not None:
+                obj = cache.get(pk)
+                if obj is not None and obj.__restored__ and force is not True:
+                    return obj
+            state = state._asdict()
+
+        if pk is None:
+            if cls.__joined_pk__ in state:
+                # When sqlalchemy does a join the key will have a prefix
+                # of the database name
+                pk = state[cls.__joined_pk__]
+            else:
+                pk = state[cls.__pk__]
 
         if obj is None:
             # Create and cache it
@@ -2421,13 +2444,14 @@ class SQLModel(Model, metaclass=SQLMeta):
         else:
             q = t.select()
         q = q.where(t.c[self.__pk__] == self._id)
-        state = await db.fetchone(q, connection=connection)
+        state = await db.fetchone(q, connection=connection, autocommit=False)
         await self.__restorestate__(state._asdict())
         return state
 
     def __prepare_state_for_db__(self) -> StateType:
         """Get the state that should be saved into the database"""
-        return self.__generated_dbstate__()
+        scope: ScopeType = {}
+        return self.__generated_dbstate__(scope)
 
     async def save(
         self: T,
