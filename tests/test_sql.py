@@ -1585,8 +1585,8 @@ async def test_save_errors(db):
         await u.save(force_insert=True, force_update=True)
 
     # Updating unsaved will not work
-    r = await u.save(force_update=True)
-    assert r.rowcount == 0
+    with pytest.raises(sa.exc.StatementError):
+        await u.save(force_update=True)
 
 
 async def test_object_caching(db):

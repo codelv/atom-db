@@ -35,6 +35,7 @@ from atom import api
 from atom.api import (
     Atom,
     Bool,
+    Constant,
     Dict,
     Enum,
     ForwardInstance,
@@ -1020,6 +1021,38 @@ class SQLModelManager(ModelManager):
         )
 
 
+@functools.lru_cache(1024)
+def create_update_statement(model: type["SQLModel"], fields: frozenset[str]):
+    """Generates a cached update statement for the given model and set of fields to update
+
+    Parameters
+    ----------
+    model: type[SQLModel]
+        The model to generate the statement for
+    fields: frozenset[str]
+        The set of fields that will be updated
+
+    Returns
+    -------
+    query: Query
+        The prepared insert statement.
+    """
+    pk_field = model.__pk__
+    table = model.__table__
+    assert table is not None
+    return (
+        table.update()
+        .where(table.c[pk_field] == sa.bindparam("__pk__"))
+        .values(
+            **{
+                f: sa.bindparam(f, type_=table.c[f].type)
+                for f in fields
+                if f != "__pk__"
+            }
+        )
+    )
+
+
 class SQLTableProxy(Atom, Generic[T]):
     #: Table this is a proxy to
     table = Instance(sa.Table, optional=False)
@@ -1039,8 +1072,30 @@ class SQLTableProxy(Atom, Generic[T]):
     #: Default queryset
     queryset = ForwardTyped(lambda: SQLQuerySet)
 
+    #: Prepared sql statements
+    __insert_stmt__ = Constant()
+    __bulk_insert_stmt__ = Constant()
+    __update_stmt__ = Constant()
+    __delete_stmt__ = Constant()
+
     def _default_queryset(self):
         return SQLQuerySet(proxy=self)
+
+    def _default___insert_stmt__(self):
+        return self.table.insert()
+
+    def _default___bulk_insert_stmt__(self):
+        return self.table.insert().returning(self.table.c[self.model.__pk__])
+
+    def _default___update_stmt__(self):
+        renamed = self.model.__renamed_fields__
+        fields = frozenset(renamed.get(f, f) for f in self.model.__fields__)
+        return create_update_statement(self.model, fields)
+
+    def _default___delete_stmt__(self):
+        return self.table.delete().where(
+            self.table.c[self.model.__pk__] == sa.bindparam("__pk__")
+        )
 
     #: Reference to the sqlalchemy engine
     #: This is used to get a connection from the connection pool.
@@ -1226,7 +1281,7 @@ class SQLTableProxy(Atom, Generic[T]):
         return obj
 
     async def bulk_create(
-        self, items: Sequence[T], connection: Optional[AsyncConnection] = None
+        self, items: Sequence[T], **kwargs
     ) -> Sequence[T]:
         """Perform a bulk create from a sequence of models. This will
         populate the primary key of the items as needed but will not pull
@@ -1237,8 +1292,8 @@ class SQLTableProxy(Atom, Generic[T]):
         ----------
         items: Sequence[T]
             The list of items to create.
-        connection: Connetion
-            The connection to use (if None one from the pool will be used)
+        kwargs:
+            Keyword arguments to pass to the db.connection
 
         Returns
         -------
@@ -1247,14 +1302,12 @@ class SQLTableProxy(Atom, Generic[T]):
 
         """
         table = self.table
-        values = [item.__prepare_state_for_db__() for item in items]
-        if not values:
+        if not items:
             return items
-        async with self.connection(connection) as conn:
-            # TODO: Properly detect?
-            pk_column = table.c[self.model.__pk__]
-            q = table.insert().returning(pk_column).values(values)
-            result = await conn.execute(q)
+        async with self.connection(**kwargs) as conn:
+            result = await conn.execute(self.__bulk_insert_stmt__, [
+                item.__prepare_state_for_db__() for item in items
+            ])
             cache = self.cache
             for r, item in zip(result.fetchall(), items):
                 # Don't overwrite if force inserting
@@ -1463,7 +1516,7 @@ class SQLQuerySet(Atom, Generic[T]):
         Parameters
         ----------
         args: List[str]
-            List of related fields fetchs
+            List of related fields to fetch
 
         Returns
         -------
@@ -2372,7 +2425,7 @@ class SQLModel(Model, metaclass=SQLMeta):
         await self.__restorestate__(state._asdict())
         return state
 
-    def __prepare_state_for_db__(self):
+    def __prepare_state_for_db__(self) -> StateType:
         """Get the state that should be saved into the database"""
         return self.__generated_dbstate__()
 
@@ -2381,9 +2434,10 @@ class SQLModel(Model, metaclass=SQLMeta):
         force_insert: bool = False,
         force_update: bool = False,
         update_fields: Optional[Sequence[str]] = None,
-        connection: Optional[AsyncConnection] = None,
+        **kwargs,
     ) -> CursorResult:
-        """Alias to save this object to the database
+        """Alias to save this object to the database. If inserting
+        the pk is added to the cache.
 
         Parameters
         ----------
@@ -2391,10 +2445,10 @@ class SQLModel(Model, metaclass=SQLMeta):
             Ensure that save performs an insert
         force_update: Bool
             Ensure that save performs an update
-        update_fields: Iterable[str]
+        update_fields: Sequence[str]
             If given, only update the given fields
-        connection: Connection
-            The connection instance to use in a transaction
+        kwargs:
+            kwargs to pass to the db connection
 
         Returns
         -------
@@ -2406,33 +2460,31 @@ class SQLModel(Model, metaclass=SQLMeta):
             raise ValueError("Cannot use force_insert and force_update together")
 
         db = self.objects
-        table = db.table
         state = self.__prepare_state_for_db__()
-        async with db.connection(connection) as conn:
+        async with db.connection(**kwargs) as conn:
             if force_update or (self._id and not force_insert):
                 # If update fields was given, only pass those
                 if update_fields is not None:
                     # Replace any update fields with the appropriate name
                     renamed = self.__renamed_fields__
-                    update_fields = [renamed.get(f, f) for f in update_fields]
+                    fields = (renamed.get(f, f) for f in update_fields)
 
                     # Replace update fields with only those given
-                    state = {f: state[f] for f in update_fields}
+                    state = {f: state[f] for f in fields}
+                    state["__pk__"] = self._id
+                    q = create_update_statement(db.model, frozenset(state))
+                    r = await conn.execute(q, state)
+                else:
+                    state["__pk__"] = self._id
+                    r = await conn.execute(db.__update_stmt__, state)
 
-                q = (
-                    table.update()
-                    .where(table.c[self.__pk__] == self._id)
-                    .values(**state)
-                )
-                r = await conn.execute(q)
                 if not r.rowcount:
                     log.warning(
                         f'Did not update "{self}", either no rows with '
                         f"pk={self._id} exist or it has not changed."
                     )
             else:
-                q = table.insert().values(**state)
-                r = await conn.execute(q)
+                r = await conn.execute(db.__insert_stmt__, state)
                 # Don't overwrite if force inserting
                 if not self._id:
                     self._id = r.inserted_primary_key[0]
@@ -2442,22 +2494,29 @@ class SQLModel(Model, metaclass=SQLMeta):
             self.__restored__ = True
             return r
 
-    async def delete(
-        self: T, connection: Optional[AsyncConnection] = None
-    ) -> Optional[CursorResult]:
-        """Alias to delete this object in the database"""
+    async def delete(self: T, **kwargs) -> Optional[CursorResult]:
+        """Alias to delete this object in the database and remove it from the cache.
+        If the primary key evaluates to false this is a no op.
+
+        Parameters
+        ----------
+        kwargs:
+            Keyword arguments passed to db.connection
+
+        Returns
+        -------
+        result: CursorResult | None
+            The result or None
+
+        """
         pk = self._id
         if not pk:
             return None
         db = self.objects
-        table = db.table  # type: sa.Table
-        q = table.delete().where(table.c[self.__pk__] == pk)
-        async with db.connection(connection) as conn:
-            r = await conn.execute(q)
+        async with db.connection(**kwargs) as conn:
+            r = await conn.execute(db.__delete_stmt__, {"__pk__": pk})
             if not r.rowcount:
-                log.warning(
-                    f'Did not delete "{self}", no rows with ' f"pk={self._id} exist."
-                )
+                log.warning(f'Did not delete "{self}", no rows with pk={pk} exist.')
             del db.cache[pk]
             del self._id
             return r
