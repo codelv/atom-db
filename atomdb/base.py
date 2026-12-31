@@ -186,8 +186,8 @@ def resolve_member_types(
     return (types,)
 
 
-def get_typed_model_subclass(m: Member, resolve: bool = False) -> Optional[Model]:
-    """ If the member is Typed or ForwardTyped to a Model subclass, return the subclass
+def get_typed_model_subclass(m: Member, resolve: bool = False) -> Optional["Model"]:
+    """If the member is Typed or ForwardTyped to a Model subclass, return the subclass
     otherwise return None.
     """
     if isinstance(m, Typed):

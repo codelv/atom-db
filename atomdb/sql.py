@@ -61,7 +61,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.sql import schema
 from sqlalchemy.sql.elements import UnaryExpression
-from sqlalchemy.sql.expression import Executable, TableClause
+from sqlalchemy.sql.expression import ColumnOperators, Executable, TableClause
 from sqlalchemy.sql.operators import asc_op, desc_op
 from sqlalchemy.sql.type_api import TypeEngine
 
@@ -201,6 +201,7 @@ class Q(Atom):
         copy = Q.__new__(Q)
         copy.clauses = self.clauses + other.clauses
         return copy
+
 
 def find_sql_models() -> Iterator[Type["SQLModel"]]:
     """Finds all non-abstract imported SQLModels by looking up subclasses
@@ -649,10 +650,11 @@ def atom_member_to_sql_column(
         f"with .tag(column=<sqlalchemy column>)"
     )
 
+
 @functools.lru_cache(1024)
 def resolve_column_operator(
     model: type["SQLModel"], query: str
-) -> tuple[ColumnOperators, set[str]]:
+) -> tuple[Callable[[sa.Column], ColumnOperators], set[str]]:
     """Create a where clause from a django-style parameter.
     This will modify the list of related clauses if a join occurs.
     Parameters
@@ -663,7 +665,7 @@ def resolve_column_operator(
         The filter key, eg name__startswith
     Returns
     -------
-    result: tuple[ColumnOperators, set[str]]
+    result: tuple[Callable[[sa.Column], ColumnOperators], set[str]]
         The column operator and the set of related clauses needed
     """
     field, *maybe_op = query.rsplit("__", 1)
@@ -700,7 +702,7 @@ def build_filter(
     if not query:
         raise ValueError("Query cannot be empty")
     scope: ScopeType = {}
-    clauses = []
+    clauses: list[Any] = []
     for k, v in query.items():
         op, new_clauses = resolve_column_operator(model, k)
         related_clauses.update(new_clauses)
@@ -714,6 +716,7 @@ def build_filter(
             v = model.serializer.flatten(v, scope)
         clauses.append(op(v))
     return and_(*clauses)
+
 
 def create_table_column(model: Type["SQLModel"], member: Member) -> Optional[sa.Column]:
     """Converts an Atom member into a sqlalchemy data type.
