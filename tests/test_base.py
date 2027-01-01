@@ -86,8 +86,7 @@ async def test_manager():
         mgr.database
 
     # Not implemented for abstract manager
-    with pytest.raises(NotImplementedError):
-        AbstractModel.objects
+    assert AbstractModel.objects is mgr
 
 
 async def test_serializer():

@@ -1781,18 +1781,18 @@ def test_abstract_tables():
 
     # Attempts to invoke create_table on abstract models should fail
     with pytest.raises(NotImplementedError):
-        AbstractUser.objects
+        AbstractUser.objects.table
 
     # Subclasses of abstract models become concrete so this is ok
-    assert CustomUser.objects
+    assert isinstance(CustomUser.objects.table, sa.Table)
 
     # Subclasses of abstract models become with Meta concrete so this is ok
-    assert CustomUserWithMeta.objects
+    assert isinstance(CustomUserWithMeta.objects.table, sa.Table)
 
     # Subclasses that inherit Meta, inherit Meta :)
     with pytest.raises(NotImplementedError):
-        AbstractCustomUser.objects  # Abstract is inherited in this case
+        AbstractCustomUser.objects.table  # Abstract is inherited in this case
 
     # This is okay too
-    CustomUser2.objects
-    CustomUser3.objects
+    CustomUser2.objects.table
+    CustomUser3.objects.table

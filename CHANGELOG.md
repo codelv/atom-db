@@ -5,6 +5,8 @@
 - Any calls that used execute, fetchall, fetchone, etc now return sqlalchemy equivalents.
 - Added django like `Q` class to do or queries
 - Removed connection_kwarg and restore_kwarg. The `connection` and `force_restore` any naming conflicts must be resolved using field renames.
+- Refactored SQLModel.objects to not use a descriptor and reduce call overhead
+- Removed `SQLModel.__table__`, use `SQLModel.objects.table` instead
 
 # 0.8.5
 

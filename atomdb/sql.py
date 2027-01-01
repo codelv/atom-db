@@ -39,13 +39,13 @@ from atom.api import (
     Dict,
     Enum,
     ForwardInstance,
-    ForwardSubclass,
     ForwardTyped,
     Instance,
     Int,
     List,
     Member,
     Set,
+    Subclass,
     Tuple,
     Typed,
     Validate,
@@ -965,9 +965,6 @@ class SQLModelManager(ModelManager):
     #: Metadata
     metadata = Instance(sa.MetaData)
 
-    #: Table proxy cache
-    proxies = Dict()
-
     #: Cache results.
     cache = Bool(True)
 
@@ -978,47 +975,12 @@ class SQLModelManager(ModelManager):
         """Create sqlalchemy tables for all registered SQLModels"""
         tables = {}
         for cls in find_sql_models():
-            table = cls.__table__
-            if table is None:
-                table = self.create_table_and_restore_fn(cls)
-            tables[cls] = table
+            tables[cls] = cls.objects.table
         return tables
 
     def create_engine(self, *args, **kwargs) -> AsyncEngine:
         """Simply calls sqlalchemy.ext.asyncio.create_async_engine"""
         return create_async_engine(*args, **kwargs)
-
-    def create_table_and_restore_fn(self, cls: Type["SQLModel"]) -> sa.Table:
-        """Generate the sqlalchemy table and optimized restore function.
-        This is done here to make sure that foreign and forwarded members
-        are now resolved.
-
-        """
-        assert cls.__table__ is None
-        assert self.metadata is not None
-        table = cls.__table__ = create_table(cls, self.metadata)
-        # At this point all forwarded members should be resolved and this
-        # should be fully optimized
-        cls.__generated_dbstate__ = generate_getstate(cls, rename=True)
-        cls.__generated_restorestate__ = generate_sql_restorestate(cls)
-        return table
-
-    def __get__(
-        self, obj: T, cls: Optional[Type[T]] = None
-    ) -> Union["SQLTableProxy[T]", "SQLModelManager"]:
-        """Retrieve the table for the requested object or class."""
-        cls = cls or obj.__class__
-        if not issubclass(cls, Model):
-            return self  # Only return the client when used from a Model
-        proxy = self.proxies.get(cls)
-        if proxy is None:
-            table = cls.__table__
-            if table is None:
-                table = self.create_table_and_restore_fn(cls)
-            proxy = self.proxies[cls] = SQLTableProxy(
-                table=table, model=cls, manager=self
-            )
-        return proxy
 
     def _default_database(self):
         raise EnvironmentError(
@@ -1044,8 +1006,7 @@ def create_update_statement(model: type["SQLModel"], fields: frozenset[str]):
         The prepared insert statement.
     """
     pk_field = model.__pk__
-    table = model.__table__
-    assert table is not None
+    table = model.objects.table
     return (
         table.update()
         .where(table.c[pk_field] == sa.bindparam("__pk__"))
@@ -1064,7 +1025,7 @@ class SQLTableProxy(Atom, Generic[T]):
     table = Instance(sa.Table, optional=False)
 
     #: Model which owns the table
-    model = ForwardSubclass(lambda: SQLModel)
+    model = Subclass(Model)
 
     #: Reference to the model manager
     manager = Instance(SQLModelManager, optional=False)
@@ -1083,6 +1044,17 @@ class SQLTableProxy(Atom, Generic[T]):
     __bulk_insert_stmt__ = Constant()
     __update_stmt__ = Constant()
     __delete_stmt__ = Constant()
+
+    def _default_table(self):
+        """Generate the sqlalchemy table and optimized save/restore functions.
+        This is done here (lazily on first access) to make sure that foreign and
+        forwarded members are now resolved so the generated code can be fully optimized.
+        """
+        model = self.model
+        table = create_table(model, self.manager.metadata)
+        model.__generated_dbstate__ = generate_getstate(model, rename=True)
+        model.__generated_restorestate__ = generate_sql_restorestate(model)
+        return table
 
     def _default_engine(self):
         db = self.manager.database
@@ -1354,14 +1326,14 @@ def resolve_from_clause(
     """
     root_model = model
 
-    from_table: Any = root_model.__table__
+    from_table: Any = root_model.objects.table
     assert from_table is not None
     tables = {from_table}
     existing_joins = set()
     result_map: dict[Member, str] = {}
     for clause in clauses:
         model = root_model
-        table = root_model.__table__
+        table = root_model.objects.table
         assert table is not None
 
         alias = []
@@ -2217,9 +2189,6 @@ class SQLMeta(ModelMeta):
         #     assert m.index not in member_indices
         #     member_indices.add(m.index)
 
-        # Set to the sqlalchemy Table
-        cls.__table__ = None
-
         # Will be set to the table model by manager, not done here to avoid
         # import errors that may occur
         cls.__backrefs__ = set()
@@ -2282,6 +2251,8 @@ class SQLMeta(ModelMeta):
                 if new_name is not None:
                     renamed_fields[old_name] = new_name
 
+        # Assign the table proxy
+        cls.objects = SQLTableProxy(model=cls, manager=SQLModelManager.instance())
         return cls
 
 
@@ -2300,9 +2271,6 @@ class SQLModel(Model, metaclass=SQLMeta):
     #: Models which link back to this
     __backrefs__: ClassVar[set[tuple[Type[Model], Member]]]
 
-    #: Reference to the sqlalchemy table backing this model
-    __table__: ClassVar[Optional[sa.Table]]
-
     #: Database name. If the `database` field of the manager is a dict
     #: This field will be used to determine which engine to use.
     __database__: ClassVar[str] = "default"
@@ -2314,8 +2282,8 @@ class SQLModel(Model, metaclass=SQLMeta):
     #: Use SQL serializer
     serializer = SQLModelSerializer.instance()
 
-    #: Use SQL object manager
-    objects = SQLModelManager.instance()
+    #: The database interface. This is assigned by the metaclass
+    objects: ClassVar[SQLTableProxy]
 
     #: ID of this object in the database. Subclasses can redefine this as needed
     _id = Typed(int).tag(primary_key=True)
@@ -2437,14 +2405,15 @@ class SQLModel(Model, metaclass=SQLMeta):
         db = self.objects
         t = db.table
         if fields is not None:
-            renamed = self.__renamed_fields__
-            columns = (t.c[renamed.get(f, f)] for f in fields)
+            get_renamed = self.__renamed_fields__.get
+            columns = (t.c[get_renamed(f, f)] for f in fields)
             q = sa.select(*columns).select_from(t)
         else:
             q = t.select()
         q = q.where(t.c[self.__pk__] == self._id)
         state = await db.fetchone(q, connection=connection, autocommit=False)
-        await self.__restorestate__(state._asdict())
+        if state:
+            await self.__restorestate__(state._asdict())
         return state
 
     def __prepare_state_for_db__(self) -> StateType:
@@ -2510,7 +2479,7 @@ class SQLModel(Model, metaclass=SQLMeta):
                 r = await conn.execute(db.__insert_stmt__, state)
                 # Don't overwrite if force inserting
                 if not self._id:
-                    self._id = r.inserted_primary_key[0]
+                    self._id = r.inserted_primary_key[0]  # type: ignore
 
                 # Save a ref to the object in the model cache
                 db.cache[self._id] = self

@@ -449,13 +449,6 @@ class ModelManager(Atom):
     def _default_database(self) -> Any:
         raise NotImplementedError
 
-    def __get__(self, obj: T, cls: Optional[Type[T]] = None):
-        """Handle objects from the class that owns the manager. Subclasses
-        should override this as needed.
-
-        """
-        raise NotImplementedError
-
 
 def generate_getstate(cls: Type["Model"], rename: bool = False) -> GetStateFn:
     """Generate an optimized __getstate__ function for the given model.
