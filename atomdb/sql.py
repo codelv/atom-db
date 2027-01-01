@@ -49,6 +49,7 @@ from atom.api import (
     Tuple,
     Typed,
     Validate,
+    observe,
 )
 from sqlalchemy import and_, not_, or_
 from sqlalchemy.engine import CursorResult, Row
@@ -180,7 +181,7 @@ CONSTRAINT_NAMING_CONVENTIONS = {
 
 log = logging.getLogger("atomdb.sql")
 
-QueryType = Union[str, Executable]
+QueryType = Executable
 T = TypeVar("T", bound="SQLModel")
 
 
@@ -219,8 +220,7 @@ def find_sql_models() -> Iterator[Type["SQLModel"]]:
     """
     for model in find_subclasses(SQLModel):
         # Get model Meta class
-        meta = getattr(model, "Meta", None)
-        if meta:
+        if meta := getattr(model, "Meta", None):
             # If this is marked as abstract ignore it
             if getattr(meta, "abstract", False):
                 continue
@@ -1015,7 +1015,9 @@ class SQLModelManager(ModelManager):
             table = cls.__table__
             if table is None:
                 table = self.create_table_and_restore_fn(cls)
-            proxy = self.proxies[cls] = SQLTableProxy(table=table, model=cls)
+            proxy = self.proxies[cls] = SQLTableProxy(
+                table=table, model=cls, manager=self
+            )
         return proxy
 
     def _default_database(self):
@@ -1064,6 +1066,12 @@ class SQLTableProxy(Atom, Generic[T]):
     #: Model which owns the table
     model = ForwardSubclass(lambda: SQLModel)
 
+    #: Reference to the model manager
+    manager = Instance(SQLModelManager, optional=False)
+
+    #: Reference to the sqlalchemy engine
+    engine = Instance(AsyncEngine, optional=False)
+
     #: Cache of pk: obj using weakrefs
     cache = Typed(weakref.WeakValueDictionary, ())
 
@@ -1075,6 +1083,18 @@ class SQLTableProxy(Atom, Generic[T]):
     __bulk_insert_stmt__ = Constant()
     __update_stmt__ = Constant()
     __delete_stmt__ = Constant()
+
+    def _default_engine(self):
+        db = self.manager.database
+        if isinstance(db, dict):
+            return db[self.model.__database__]
+        return db
+
+    @observe("manager", "manager.database")
+    def _update_engine(self, change):
+        """Update the engine reference if the database changes"""
+        if change["type"] == "update":
+            self.engine = self._default_engine()
 
     def _default_queryset(self):
         return SQLQuerySet(proxy=self)
@@ -1094,16 +1114,6 @@ class SQLTableProxy(Atom, Generic[T]):
         return self.table.delete().where(
             self.table.c[self.model.__pk__] == sa.bindparam("__pk__")
         )
-
-    #: Reference to the sqlalchemy engine
-    #: This is used to get a connection from the connection pool.
-    @property
-    def engine(self) -> AsyncEngine:
-        """Retrieve the database engine."""
-        db = SQLModelManager.instance().database
-        if isinstance(db, dict):
-            return db[self.model.__database__]
-        return db
 
     @asynccontextmanager
     async def connection(
@@ -1169,10 +1179,13 @@ class SQLTableProxy(Atom, Generic[T]):
         autocommit: Optional[bool] = None,
         **kwargs,
     ) -> CursorResult:
+        """Execute a query and return the result."""
         async with self.connection(connection, isolation_level, autocommit) as conn:
-            if isinstance(query, str):
-                query = sa.text(query)
             return await conn.execute(query, *args, **kwargs)
+
+    async def execute_str(self, query: str, *args, **kwargs):
+        """Same as execute but uses a string sa.text to convert the query Executable"""
+        return await self.execute(sa.text(query), *args, **kwargs)
 
     async def fetchall(self, query: QueryType, **kwargs) -> Sequence[Row]:
         """Fetch all results for the query.
