@@ -40,7 +40,7 @@ setup(
     python_requires=">=3.12",
     install_requires=["atom>=0.7.0"],
     extras_require={
-        "sql": ["sqlalchemy[asyncio]>=2"],  # sql support
+        "sql": ["sqlalchemy[asyncio]>=2", "lru-dict>=1.2"],  # sql support
         "nosql": ["motor"],  # nosql support
     },
     ext_modules=[ext_module],

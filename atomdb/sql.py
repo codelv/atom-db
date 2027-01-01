@@ -50,6 +50,7 @@ from atom.api import (
     Typed,
     Validate,
 )
+from lru import LRU
 from sqlalchemy import and_, not_, or_
 from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.ext.asyncio import (
@@ -182,6 +183,39 @@ log = logging.getLogger("atomdb.sql")
 
 QueryType = Union[str, Executable]
 T = TypeVar("T", bound="SQLModel")
+
+
+def lru_cache(maxsize: int):
+    """Decorator to memoize a function using an LRU dict cache.
+
+    This is a drop-in replacement for :func:`functools.lru_cache` that uses
+    the C implementation of the LRU dict from the ``lru-dict`` package to
+    store the cached results.
+
+    Parameters
+    ----------
+    maxsize: int
+        The maximum number of results to cache.  When the cache is full,
+        the least recently used result is evicted.
+    """
+
+    def decorator(fn):
+        cache = LRU(maxsize)
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            key = args if not kwargs else (args, frozenset(kwargs.items()))
+            try:
+                return cache[key]
+            except KeyError:
+                result = fn(*args, **kwargs)
+                cache[key] = result
+                return result
+
+        wrapper.cache_clear = cache.clear
+        return wrapper
+
+    return decorator
 
 
 class Q(Atom):
@@ -452,7 +486,7 @@ def py_type_to_sql_column(
     )
 
 
-@functools.lru_cache(1024)
+@lru_cache(1024)
 def resolve_member_column(
     model: Type["SQLModel"], field: str
 ) -> tuple[sa.Column, set[str]]:
@@ -521,7 +555,7 @@ def resolve_member_column(
     return col, related_clauses
 
 
-@functools.lru_cache(1024)
+@lru_cache(1024)
 def resolve_backref(model: Type["SQLModel"], through: Type["SQLModel"]) -> Member:
     """Find the member on the through model that refers to the given model."""
     assert model.objects and through.objects  # Force creation
@@ -531,7 +565,7 @@ def resolve_backref(model: Type["SQLModel"], through: Type["SQLModel"]) -> Membe
     raise UnresolvableError(f"No backref relation found between {model} and {through}")
 
 
-@functools.lru_cache(1024)
+@lru_cache(1024)
 def resolve_relation(
     model: Type["SQLModel"], field: str
 ) -> tuple[Member, Type[Model], Member, sa.Column]:
@@ -656,7 +690,7 @@ def atom_member_to_sql_column(
     )
 
 
-@functools.lru_cache(1024)
+@lru_cache(1024)
 def resolve_column_operator(
     model: type["SQLModel"], query: str
 ) -> tuple[Callable[[sa.Column], ColumnOperators], set[str]]:
@@ -1025,7 +1059,7 @@ class SQLModelManager(ModelManager):
         )
 
 
-@functools.lru_cache(1024)
+@lru_cache(1024)
 def create_update_statement(model: type["SQLModel"], fields: frozenset[str]):
     """Generates a cached update statement for the given model and set of fields to update
 
@@ -1323,7 +1357,7 @@ class SQLTableProxy(Atom, Generic[T]):
         return getattr(self.queryset, name)
 
 
-@functools.lru_cache(1024)
+@lru_cache(1024)
 def resolve_from_clause(
     model: Type["SQLModel"], clauses: tuple[str], join_type: str = "inner"
 ) -> tuple[set[sa.Table], TableClause, dict[Member, str]]:
