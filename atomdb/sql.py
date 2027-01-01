@@ -204,9 +204,11 @@ class Q(Atom):
 
     def compile(self, model: type["SQLModel"], related_clauses: set[str]):
         """Compile the query for the model"""
-        return or_(
-            *(build_filter(model, query, related_clauses) for query in self.clauses)
-        )
+        clauses = [
+            build_filter(model, query, related_clauses) for query in self.clauses
+        ]
+        # Avoid the overhead of or_ when there is only a single clause
+        return clauses[0] if len(clauses) == 1 else or_(*clauses)
 
 
 def find_sql_models() -> Iterator[Type["SQLModel"]]:
@@ -720,7 +722,8 @@ def build_filter(
             # Flatten lists when using in or notin ops
             v = model.serializer.flatten(v, scope)
         clauses.append(op(v))
-    return and_(*clauses)
+    # Avoid the overhead of and_ when there is only a single clause
+    return clauses[0] if len(clauses) == 1 else and_(*clauses)
 
 
 def create_table_column(model: Type["SQLModel"], member: Member) -> Optional[sa.Column]:
@@ -1441,7 +1444,13 @@ class SQLQuerySet(Atom, Generic[T]):
             tables = {from_table}
 
         if query_type == "select":
-            q: Any = sa.select(*(columns or tables)).select_from(from_table)
+            if related_clauses:
+                # select_from is required to control the join structure
+                q: Any = sa.select(*(columns or tables)).select_from(from_table)
+            else:
+                # select_from is redundant here since the table (or columns
+                # referencing it) is already included in the select clause
+                q = sa.select(*(columns or tables))
             if use_labels:
                 q = q.set_label_style(sa.LABEL_STYLE_TABLENAME_PLUS_COL)
         elif query_type == "delete":
@@ -1455,7 +1464,10 @@ class SQLQuerySet(Atom, Generic[T]):
             q = q.distinct(*distinct_clauses)
 
         if filter_clauses := self.filter_clauses:
-            q = q.where(and_(*filter_clauses))
+            # Avoid the overhead of and_ when there is only a single clause
+            q = q.where(
+                filter_clauses[0] if len(filter_clauses) == 1 else and_(*filter_clauses)
+            )
 
         if order_clauses := self.order_clauses:
             q = q.order_by(*order_clauses)
