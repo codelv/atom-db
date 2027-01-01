@@ -1443,17 +1443,15 @@ class SQLQuerySet(Atom, Generic[T]):
     def query(self, query_type: str = "select", *columns, **kwargs):
         if kwargs:
             return self.filter(**kwargs).query(query_type, *columns)
-        p = self.proxy
 
         if related_clauses := self.related_clauses:
-            join_type = self.join_type
             use_labels = True
             tables, from_table, result_map = resolve_from_clause(
-                p.model, tuple(related_clauses), join_type
+                self.proxy.model, tuple(related_clauses), self.join_type
             )
         else:
             use_labels = False
-            from_table = p.table
+            from_table = self.proxy.table
             result_map = None
             tables = {from_table}
 
@@ -1472,7 +1470,7 @@ class SQLQuerySet(Atom, Generic[T]):
             q = q.distinct(*distinct_clauses)
 
         if filter_clauses := self.filter_clauses:
-            q = q.where(sa.and_(*filter_clauses))
+            q = q.where(and_(*filter_clauses))
 
         if order_clauses := self.order_clauses:
             q = q.order_by(*order_clauses)
@@ -2388,9 +2386,7 @@ class SQLModel(Model, metaclass=SQLMeta):
             # Merge any prefetched relation members into the restore state
             # so the base class's restore method can find them.
             if prefetched is not None:
-                prefetched_state = prefetched.get(pk)
-                if prefetched_state is not None:
-                    state = dict(state)  # Convert row proxy
+                if prefetched_state := prefetched.get(pk):
                     state.update(prefetched_state)
 
             # This ideally should only be done if created
@@ -2480,8 +2476,8 @@ class SQLModel(Model, metaclass=SQLMeta):
                 # If update fields was given, only pass those
                 if update_fields is not None:
                     # Replace any update fields with the appropriate name
-                    renamed = self.__renamed_fields__
-                    fields = (renamed.get(f, f) for f in update_fields)
+                    get_renamed = self.__renamed_fields__.get
+                    fields = (get_renamed(f, f) for f in update_fields)
 
                     # Replace update fields with only those given
                     state = {f: state[f] for f in fields}
