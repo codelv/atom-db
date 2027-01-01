@@ -201,6 +201,12 @@ class Q(Atom):
         copy.clauses = self.clauses + other.clauses
         return copy
 
+    def compile(self, model: type["SQLModel"], related_clauses: set[str]):
+        """Compile the query for the model"""
+        return or_(
+            *(build_filter(model, query, related_clauses) for query in self.clauses)
+        )
+
 
 def find_sql_models() -> Iterator[Type["SQLModel"]]:
     """Finds all non-abstract imported SQLModels by looking up subclasses
@@ -1650,32 +1656,23 @@ class SQLQuerySet(Atom, Generic[T]):
             A clone of this queryset with the filter terms added.
 
         """
-        p = self.proxy
-        copy = self.clone()
-        if connection is not None:
-            copy.connection = connection
-        if force_restore is not None:
-            copy.force_restore = force_restore
-        filter_clauses = copy.filter_clauses
-        related_clauses = copy.related_clauses
+        model = self.proxy.model
+        filter_clauses = self.filter_clauses[:]
+        related_clauses = self.related_clauses.copy()
 
         # Build filter
         for arg in args:
             if isinstance(arg, Q):
-                filter_clauses.append(
-                    or_(
-                        *(
-                            build_filter(p.model, query, related_clauses)
-                            for query in arg.clauses
-                        )
-                    )
-                )
-            else:
-                filter_clauses.append(arg)
-
+                arg = arg.compile(model, related_clauses)
+            filter_clauses.append(arg)
         if kwargs:
-            filter_clauses.append(build_filter(p.model, kwargs, related_clauses))
-        return copy
+            filter_clauses.append(build_filter(model, kwargs, related_clauses))
+        return self.clone(
+            connection=connection or self.connection,
+            force_restore=force_restore or self.force_restore,
+            filter_clauses=filter_clauses,
+            related_clauses=related_clauses,
+        )
 
     def exclude(
         self,
@@ -1701,31 +1698,24 @@ class SQLQuerySet(Atom, Generic[T]):
             A clone of this queryset with the excluded filter terms added.
 
         """
-        p = self.proxy
-        copy = self.clone()
-        if connection is not None:
-            copy.connection = connection
-        if force_restore is not None:
-            copy.force_restore = force_restore
-        filter_clauses = copy.filter_clauses
-        related_clauses = copy.related_clauses
+        model = self.proxy.model
+        filter_clauses = self.filter_clauses[:]
+        related_clauses = self.related_clauses.copy()
 
         # Build filter
         for arg in args:
             if isinstance(arg, Q):
-                clause = or_(
-                    *(
-                        build_filter(p.model, query, related_clauses)
-                        for query in arg.clauses
-                    )
-                )
-            else:
-                clause = arg
-            filter_clauses.append(not_(clause))
+                arg = arg.compile(model, related_clauses)
+            filter_clauses.append(not_(arg))
 
         if kwargs:
-            filter_clauses.append(not_(build_filter(p.model, kwargs, related_clauses)))
-        return copy
+            filter_clauses.append(not_(build_filter(model, kwargs, related_clauses)))
+        return self.clone(
+            connection=connection or self.connection,
+            force_restore=force_restore or self.force_restore,
+            filter_clauses=filter_clauses,
+            related_clauses=related_clauses,
+        )
 
     def __getitem__(self, key: Union[int, slice]) -> "SQLQuerySet[T]":
         if isinstance(key, slice):
