@@ -1543,6 +1543,25 @@ async def test_save_update_fields(db):
     assert page.visits == 1
 
 
+async def test_load(db):
+    """Test that using load populates the data from just an id"""
+    await reset_tables(User)
+
+    user = await User.objects.create(name="Bob", email="bob@example.com", active=True)
+    pk = user._id
+    del user
+    User.objects.cache.clear()
+    gc.collect()
+
+    user = User(_id=pk)
+    assert not user.__restored__
+    await user.load()
+    assert user.__restored__
+    assert user.name == "Bob"
+    assert user.email == "bob@example.com"
+    assert user.active is True
+
+
 async def test_load_fields(db):
     """Test that using load with fields only loads the given field"""
     await reset_tables(User)

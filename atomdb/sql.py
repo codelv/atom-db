@@ -1047,6 +1047,7 @@ class SQLTableProxy(Atom, Generic[T]):
     __bulk_insert_stmt__ = Constant()
     __update_stmt__ = Constant()
     __delete_stmt__ = Constant()
+    __load_stmt__ = Constant()
 
     def _default_table(self):
         """Generate the sqlalchemy table and optimized save/restore functions.
@@ -1087,6 +1088,11 @@ class SQLTableProxy(Atom, Generic[T]):
 
     def _default___delete_stmt__(self):
         return self.table.delete().where(
+            self.table.c[self.model.__pk__] == sa.bindparam("__pk__")
+        )
+
+    def _default___load_stmt__(self):
+        return self.table.select().where(
             self.table.c[self.model.__pk__] == sa.bindparam("__pk__")
         )
 
@@ -1162,7 +1168,7 @@ class SQLTableProxy(Atom, Generic[T]):
         """Same as execute but uses a string sa.text to convert the query Executable"""
         return await self.execute(sa.text(query), *args, **kwargs)
 
-    async def fetchall(self, query: QueryType, **kwargs) -> Sequence[Row]:
+    async def fetchall(self, query: QueryType, *args, **kwargs) -> Sequence[Row]:
         """Fetch all results for the query.
 
         Parameters
@@ -1176,10 +1182,10 @@ class SQLTableProxy(Atom, Generic[T]):
             List of rows returned, NOT objects
 
         """
-        return (await self.execute(query, **kwargs)).fetchall()
+        return (await self.execute(query, *args, **kwargs)).fetchall()
 
     async def fetchmany(
-        self, query: QueryType, size: Optional[int] = None, **kwargs
+        self, query: QueryType, *args, size: Optional[int] = None, **kwargs
     ) -> Sequence[Row]:
         """Fetch size results for the query.
 
@@ -1194,9 +1200,9 @@ class SQLTableProxy(Atom, Generic[T]):
             List of rows returned, NOT objects
 
         """
-        return (await self.execute(query, **kwargs)).fetchmany(size)
+        return (await self.execute(query, *args, **kwargs)).fetchmany(size)
 
-    async def fetchone(self, query: QueryType, **kwargs) -> Optional[Row]:
+    async def fetchone(self, query: QueryType, *args, **kwargs) -> Optional[Row]:
         """Fetch a single result for the query.
 
         Parameters
@@ -1209,9 +1215,9 @@ class SQLTableProxy(Atom, Generic[T]):
         rows: Object or None
             The row returned or None
         """
-        return (await self.execute(query, **kwargs)).fetchone()
+        return (await self.execute(query, *args, **kwargs)).fetchone()
 
-    async def scalar(self, query: QueryType, **kwargs):
+    async def scalar(self, query: QueryType, *args, **kwargs):
         """Fetch the scalar result for the query.
 
         Parameters
@@ -1224,7 +1230,7 @@ class SQLTableProxy(Atom, Generic[T]):
         result: Object or None
             The the first column of the first row or None
         """
-        return (await self.execute(query, **kwargs)).scalar()
+        return (await self.execute(query, *args, **kwargs)).scalar()
 
     async def get_or_create(
         self, connection: Optional[AsyncConnection] = None, **filters
@@ -2388,24 +2394,20 @@ class SQLModel(Model, metaclass=SQLMeta):
         return obj
 
     async def load(
-        self: T,
-        connection: Optional[AsyncConnection] = None,
-        reload: bool = False,
-        fields: Optional[Sequence[str]] = None,
+        self: T, reload: bool = False, fields: Optional[Sequence[str]] = None, **kwargs
     ) -> Optional[Row]:
         """Alias to load this object from the database
 
         Parameters
         ----------
-        connection: Connection
-            The connection instance to use in a transaction
         reload: Bool
             If True force reloading the state even if the state has
             already been loaded.
         fields: Sequence[str]
             Optional list of field names to load. Use this to refresh
             specific fields from the database.
-
+        kwargs:
+            kwargs to pass to the db connection
         Returns
         -------
         state: Optional[Row]
@@ -2415,18 +2417,23 @@ class SQLModel(Model, metaclass=SQLMeta):
         if skip or not self._id:
             return None  # Already loaded or won't do anything
         db = self.objects
-        t = db.table
-        if fields is not None:
-            get_renamed = self.__renamed_fields__.get
-            columns = (t.c[get_renamed(f, f)] for f in fields)
-            q = sa.select(*columns).select_from(t)
-        else:
-            q = t.select()
-        q = q.where(t.c[self.__pk__] == self._id)
-        state = await db.fetchone(q, connection=connection, autocommit=False)
-        if state:
-            await self.__restorestate__(state._asdict())
-        return state
+        async with db.connection(**kwargs) as conn:
+            if fields is not None:
+                t = db.table
+                get_renamed = self.__renamed_fields__.get
+                columns = (t.c[get_renamed(f, f)] for f in fields)
+                q = (
+                    sa.select(*columns)
+                    .select_from(t)
+                    .where(t.c[self.__pk__] == self._id)
+                )
+                r = await conn.execute(q)
+            else:
+                r = await conn.execute(db.__load_stmt__, {"__pk__": self._id})
+            state = r.fetchone()
+            if state:
+                await self.__restorestate__(state._asdict())
+            return state
 
     def __prepare_state_for_db__(self) -> StateType:
         """Get the state that should be saved into the database"""
