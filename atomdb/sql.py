@@ -1034,7 +1034,7 @@ class SQLTableProxy(Atom, Generic[T]):
     manager = Instance(SQLModelManager, optional=False)
 
     #: Reference to the sqlalchemy engine
-    engine = Instance(AsyncEngine, optional=False)
+    engine = Instance(AsyncEngine)
 
     #: Cache of pk: obj using weakrefs
     cache = Typed(weakref.WeakValueDictionary, ())
