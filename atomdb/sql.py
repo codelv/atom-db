@@ -960,8 +960,6 @@ class SQLModelManager(ModelManager):
 
     """
 
-    DEFAULT_AUTOCOMMIT = True
-
     #: Constraint naming convenctions
     conventions = Dict(default=CONSTRAINT_NAMING_CONVENTIONS)
 
@@ -1101,7 +1099,6 @@ class SQLTableProxy(Atom, Generic[T]):
         self,
         connection: Optional[AsyncConnection] = None,
         isolation_level: Optional[str] = None,
-        autocommit: Optional[bool] = None,
     ) -> AsyncIterator[AsyncConnection]:
         """Create a new connection or the return given connection as an async
         contextual object.
@@ -1111,10 +1108,7 @@ class SQLTableProxy(Atom, Generic[T]):
         connection: Database connection or None
             The connection to return
         isolation_level: str or None
-            The isolation level for this connection
-        autocommit: bool or None
-            Whether to call commit automatically after exiting. If left at None
-            it will commit if the connection was is None to retain old behavior.
+            The isolation level used for the connection.
         Returns
         -------
         connection: AsyncConnection
@@ -1122,19 +1116,16 @@ class SQLTableProxy(Atom, Generic[T]):
 
         """
         if connection is None:
-            if autocommit is None:
-                autocommit = SQLModelManager.DEFAULT_AUTOCOMMIT
-            async with self.engine.connect() as conn:
-                if isolation_level:
-                    conn = await conn.execution_options(isolation_level=isolation_level)
-                yield conn
-                if autocommit:
+            if isolation_level is None:
+                async with self.engine.connect() as conn:
+                    yield conn  # Let the user manage commit/rollback
                     await conn.commit()
+            else:
+                async with self.engine.connect() as conn:
+                    yield await conn.execution_options(isolation_level=isolation_level)
 
         else:
-            yield connection
-            if autocommit:
-                await connection.commit()
+            yield connection  # Let the passed in connection handle commit/rollback
 
     @property
     def session(self) -> AsyncSession:
@@ -1157,11 +1148,10 @@ class SQLTableProxy(Atom, Generic[T]):
         *args,
         connection: Optional[AsyncConnection] = None,
         isolation_level: Optional[str] = None,
-        autocommit: Optional[bool] = None,
         **kwargs,
     ) -> CursorResult:
         """Execute a query and return the result."""
-        async with self.connection(connection, isolation_level, autocommit) as conn:
+        async with self.connection(connection, isolation_level) as conn:
             return await conn.execute(query, *args, **kwargs)
 
     async def execute_str(self, query: str, *args, **kwargs):
@@ -1792,7 +1782,7 @@ class SQLQuerySet(Atom, Generic[T]):
         if distinct:
             q = q.distinct()
         cursor = await self.proxy.fetchall(
-            q, connection=self.connection, autocommit=False
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
         )
         if flat:
             return [row[0] for row in cursor]
@@ -1814,7 +1804,9 @@ class SQLQuerySet(Atom, Generic[T]):
         else:
             subq = self.query("select")
         q = sa.func.count().select().select_from(subq.alias("subq"))
-        return await self.proxy.scalar(q, connection=self.connection, autocommit=False)
+        return await self.proxy.scalar(
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
+        )
 
     def max(self, *columns):
         return self.aggregate(*columns, func=sa.func.max)
@@ -1837,19 +1829,25 @@ class SQLQuerySet(Atom, Generic[T]):
             columns.append(func(col) if func is not None else col)
         subq = self.query("select").alias("subquery")
         q = sa.select(columns).select_from(subq)
-        return self.proxy.fetchone(q, connection=self.connection, autocommit=False)
+        return self.proxy.fetchone(
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
+        )
 
     async def exists(self, *args, **kwargs) -> bool:
         if args or kwargs:
             return await self.filter(*args, **kwargs).exists()
         q = sa.exists(self.query("select")).select()
-        return await self.proxy.scalar(q, connection=self.connection, autocommit=False)
+        return await self.proxy.scalar(
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
+        )
 
     async def delete(self, *args, **kwargs):
         if args or kwargs:
             return await self.filter(*args, **kwargs).delete()
         q = self.query("delete")
-        return await self.proxy.execute(q, connection=self.connection)
+        return await self.proxy.execute(
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
+        )
 
     async def update(self, **values):
         """Perform an update of the given values."""
@@ -1858,7 +1856,9 @@ class SQLQuerySet(Atom, Generic[T]):
             if py_name in values:
                 values[db_name] = values.pop(py_name)
         q = self.query("update").values(**values)
-        return await self.proxy.execute(q, connection=self.connection)
+        return await self.proxy.execute(
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
+        )
 
     def __await__(self):
         # So await Model.objects.filter() works
@@ -1882,7 +1882,7 @@ class SQLQuerySet(Atom, Generic[T]):
         q = self.query("select")
         restore = self.proxy.model.restore
         cursor = await self.proxy.fetchall(
-            q, connection=self.connection, autocommit=False
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
         )
         force = self.force_restore
         return [
@@ -1904,7 +1904,9 @@ class SQLQuerySet(Atom, Generic[T]):
         if args or kwargs:
             return await self.filter(*args, **kwargs).get()
         q = self.query("select")
-        row = await self.proxy.fetchone(q, connection=self.connection, autocommit=False)
+        row = await self.proxy.fetchone(
+            q, connection=self.connection, isolation_level="AUTOCOMMIT"
+        )
         if row is None:
             return None
         cache = await self.prefetch()
@@ -2394,7 +2396,10 @@ class SQLModel(Model, metaclass=SQLMeta):
         return obj
 
     async def load(
-        self: T, reload: bool = False, fields: Optional[Sequence[str]] = None, **kwargs
+        self: T,
+        reload: bool = False,
+        fields: Optional[Sequence[str]] = None,
+        connection: Optional[AsyncConnection] = None,
     ) -> Optional[Row]:
         """Alias to load this object from the database
 
@@ -2406,8 +2411,9 @@ class SQLModel(Model, metaclass=SQLMeta):
         fields: Sequence[str]
             Optional list of field names to load. Use this to refresh
             specific fields from the database.
-        kwargs:
-            kwargs to pass to the db connection
+        connection: AsyncConnection | None
+            The connection to use
+
         Returns
         -------
         state: Optional[Row]
@@ -2417,7 +2423,7 @@ class SQLModel(Model, metaclass=SQLMeta):
         if skip or not self._id:
             return None  # Already loaded or won't do anything
         db = self.objects
-        async with db.connection(**kwargs) as conn:
+        async with db.connection(connection, "AUTOCOMMIT") as conn:
             if fields is not None:
                 t = db.table
                 get_renamed = self.__renamed_fields__.get
@@ -2445,7 +2451,7 @@ class SQLModel(Model, metaclass=SQLMeta):
         force_insert: bool = False,
         force_update: bool = False,
         update_fields: Optional[Sequence[str]] = None,
-        **kwargs,
+        connection: Optional[AsyncConnection] = None,
     ) -> CursorResult:
         """Alias to save this object to the database. If inserting
         the pk is added to the cache.
@@ -2458,8 +2464,8 @@ class SQLModel(Model, metaclass=SQLMeta):
             Ensure that save performs an update
         update_fields: Sequence[str]
             If given, only update the given fields
-        kwargs:
-            kwargs to pass to the db connection
+        connection: AsyncConnection | None
+            The connection to use
 
         Returns
         -------
@@ -2472,7 +2478,7 @@ class SQLModel(Model, metaclass=SQLMeta):
 
         db = self.objects
         state = self.__prepare_state_for_db__()
-        async with db.connection(**kwargs) as conn:
+        async with db.connection(connection, "AUTOCOMMIT") as conn:
             if force_update or (self._id and not force_insert):
                 # If update fields was given, only pass those
                 if update_fields is not None:
@@ -2505,14 +2511,16 @@ class SQLModel(Model, metaclass=SQLMeta):
             self.__restored__ = True
             return r
 
-    async def delete(self: T, **kwargs) -> Optional[CursorResult]:
+    async def delete(
+        self: T, connection: Optional[AsyncConnection] = None
+    ) -> Optional[CursorResult]:
         """Alias to delete this object in the database and remove it from the cache.
         If the primary key evaluates to false this is a no op.
 
         Parameters
         ----------
-        kwargs:
-            Keyword arguments passed to db.connection
+        connection: AsyncConnection | None
+            The connection to use
 
         Returns
         -------
@@ -2524,7 +2532,7 @@ class SQLModel(Model, metaclass=SQLMeta):
         if not pk:
             return None
         db = self.objects
-        async with db.connection(**kwargs) as conn:
+        async with db.connection(connection, "AUTOCOMMIT") as conn:
             r = await conn.execute(db.__delete_stmt__, {"__pk__": pk})
             if not r.rowcount:
                 log.warning(f'Did not delete "{self}", no rows with pk={pk} exist.')
